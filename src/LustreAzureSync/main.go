@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sync"
+	"sync/atomic"
 
 	"log/slog"
 
@@ -371,12 +372,14 @@ func move_blob(sourcePath string, targetPath string, checkSourceExists bool) {
 	targetBlobClient, err := blob.NewClient(targetBlobUrl, cred, nil)
 	if err != nil {
 		slog.Warn("Failed to get targetBlobClient", "targetBlobUrl", targetBlobUrl, "error", err)
+		return
 	}
 
 	sourceBlobUrl := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, sourcePath)
 	sourceBlobClient, err := blob.NewClient(sourceBlobUrl, cred, nil)
 	if err != nil {
 		slog.Warn("Failed to get sourceBlobClient", "sourceBlobUrl", sourceBlobUrl, "error", err)
+		return
 	}
 
 	if checkSourceExists {
@@ -603,55 +606,53 @@ func create_file_dict(path string, root string, isDir bool, isSymlink bool) (map
 // NOTE: all errors are written to the error log but the walk will continue
 func walk_filesystem(root string, messages chan map[string]string) {
 
-	nEntries := 0
-	nSymlinks := 0
-	nDirectories := 0
+	var nEntries, nSymlinks, nDirectories atomic.Int64
 
 	sem := make(chan struct{}, 64)
 	var wg sync.WaitGroup
 
 	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		// Log errors and continue rather than stopping entirely.
+		if err != nil {
+			slog.Error("Error accessing path", "path", path, "error", err)
+			return nil
+		}
+		if d == nil {
+			return nil
+		}
+
+		n := nEntries.Add(1)
+		if n%10000 == 0 {
+			slog.Info("Walking filesystem", "total_entries", n, "total_dirs", nDirectories.Load(), "total_symlinks", nSymlinks.Load())
+		}
+
+		// only directories and symlinks are tracked; the entry type comes
+		// from the directory read so no extra stat is needed
+		var isDir, isSymlink bool
+		switch {
+		case d.IsDir():
+			isDir = true
+			nDirectories.Add(1)
+		case d.Type()&fs.ModeSymlink != 0:
+			isSymlink = true
+			nSymlinks.Add(1)
+		default:
+			return nil
+		}
 
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(path string, d fs.DirEntry) error {
+		go func() {
 			defer wg.Done()
-			defer func() { <-sem }() // Release the semaphore slot
-			var fileDict map[string]string
+			defer func() { <-sem }()
 
-			info, err := os.Lstat(path)
+			fileDict, err := create_file_dict(path, root, isDir, isSymlink)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "stat error for %q: %v\n", path, err)
-				return nil
+				slog.Warn("Failed to create file dict", "path", path, "error", err)
+				return
 			}
-
-			// Log errors and continue rather than stopping entirely.
-			if err != nil {
-				slog.Error("Error accessing path", "path", path, "error", err)
-				return nil
-			}
-
-			nEntries++
-			if nEntries%10000 == 0 {
-				slog.Info("Walking filesystem", "total_entries", nEntries, "total_dirs", nDirectories, "total_symlinks", nSymlinks)
-			}
-
-			if d.IsDir() {
-				nDirectories++
-				fileDict, err = create_file_dict(path, root, true, false)
-			} else if info.Mode()&os.ModeSymlink != 0 {
-				nSymlinks++
-				fileDict, err = create_file_dict(path, root, false, true)
-			}
-
-			if err == nil {
-				messages <- fileDict
-			} else {
-				slog.Warn("Failed to create file dict for ", "path", path)
-			}
-
-			return nil
-		}(path, d)
+			messages <- fileDict
+		}()
 
 		return nil
 	})
@@ -850,20 +851,20 @@ func main() {
 
 	slog.Info("Initialising")
 
-	messages := make(chan map[string]string)
+	messages := make(chan map[string]string, 1024)
 	startTime := time.Now()
 	go func() { walk_filesystem(mountRoot, messages) }()
 	for {
 		j, more := <-messages
 		if more {
 			if j["isDir"] == "true" {
-				dirLookup[j["fid"]] = lfsent{j["name"], j["parentFid"]}
+				dirLookup[j["fid"]] = lfsent{name: j["name"], parent: j["parentFid"]}
 			} else {
-				symlinkLookup[j["fid"]] = lfsent{j["name"], j["parentFid"]}
+				symlinkLookup[j["fid"]] = lfsent{name: j["name"], parent: j["parentFid"]}
 			}
 
 		} else {
-			fmt.Println("Processed all files")
+			slog.Info("Processed all files")
 			break
 		}
 	}
