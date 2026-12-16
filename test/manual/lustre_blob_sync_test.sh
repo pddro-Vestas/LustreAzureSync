@@ -10,38 +10,41 @@
 
 set -u
 
-MOUNT_ROOT=/lustre
+UNIT_FILE=/lib/systemd/system/lustremetasync.service
+AZCOPY=${AZCOPY:-/usr/local/bin/azcopy}
 BASE_DIR=""
-ACCOUNT=""
-CONTAINER=""
-SUFFIX="blob.core.windows.net"
-ARCHIVE_ID=1
 WAIT=180
 POLL=5
-AUTOREMOVE=0
 KEEP=0
 RISKY=0
 CLEAN_BLOBS=0
 DO_LOGIN=1
 TMP_REPEATS=20
 
+# Settings read from the service unit (see read_unit)
+MOUNT_ROOT=/lustre
+ACCOUNT=""
+CONTAINER=""
+SUFFIX="blob.core.windows.net"
+ARCHIVE_ID=1
+AUTOREMOVE=0
+HNS=0
+SERVICE_LOG=""
+
 usage() {
     cat <<EOF
-Usage: $0 -a <storage_account> -c <container> [options]
+Usage: $0 [options]
 
-Required:
-  -a ACCOUNT    storage account name
-  -c CONTAINER  blob container that LustreAzureSync is syncing to
+The storage account, container, mount root and the -hns, -autoremove, -suffix and
+-archiveid flags are read from the ExecStart line of the LustreAzureSync service unit.
+The test stops immediately if the unit file is missing or incomplete.
 
 Options:
-  -m DIR        Lustre mount root that LustreAzureSync uses (-mountroot)   [default: $MOUNT_ROOT]
+  -u FILE       service unit file                          [default: $UNIT_FILE]
   -d DIR        directory under the mount root to create the test folder in [default: the mount root]
-  -s SUFFIX     storage endpoint suffix                                     [default: $SUFFIX]
-  -i ID         HSM archive id                                              [default: $ARCHIVE_ID]
-  -w SECONDS    how long to wait for each sync step                         [default: $WAIT]
-  -A            LustreAzureSync runs with -autoremove (expect file blobs to be deleted)
+  -w SECONDS    how long to wait for each sync step        [default: $WAIT]
   -R            also test risky names (?, *, backslash, trailing dot, <>|)
-  -r N          number of temporary-directory renames to repeat             [default: $TMP_REPEATS]
+  -r N          number of temporary-directory renames to repeat [default: $TMP_REPEATS]
   -k            keep the test directory on Lustre when finished
   -C            delete the test blobs from the container when finished
   -L            skip 'azcopy login --identity' (already logged in)
@@ -49,17 +52,64 @@ Options:
 EOF
 }
 
-while getopts "a:c:m:d:s:i:w:r:ARkCLh" opt; do
+die() { echo "ERROR: $*" >&2; exit 2; }
+
+# Reads the LustreAzureSync settings from the unit file and exits at once if they are not usable.
+read_unit() {
+    [ -r "$UNIT_FILE" ] || die "service unit '$UNIT_FILE' not found or not readable"
+
+    local line cmd tok name val hasval i
+    # Join continuation lines and keep the last ExecStart.
+    line=$(sed -e ':a' -e '/\\$/N' -e 's/\\\n//' -e 'ta' "$UNIT_FILE" | grep -E '^[[:space:]]*ExecStart=' | tail -n 1)
+    [ -n "$line" ] || die "no ExecStart= line in $UNIT_FILE"
+    cmd=${line#*ExecStart=}
+    cmd=${cmd#[-@:+!]}
+
+    # xargs removes the quotes around values such as -mountroot "/ifs"
+    local -a T
+    mapfile -t T < <(printf '%s\n' "$cmd" | xargs -n1 2>/dev/null)
+    [ "${#T[@]}" -gt 0 ] || die "cannot parse the ExecStart line in $UNIT_FILE: $cmd"
+    [[ ${T[0]##*/} == LustreAzureSync* ]] || die "ExecStart in $UNIT_FILE does not run LustreAzureSync: ${T[0]}"
+
+    for ((i = 1; i < ${#T[@]}; i++)); do
+        tok=${T[i]}
+        [[ $tok == -* ]] || continue
+        name=${tok#-}; name=${name#-}
+        hasval=0; val=""
+        if [[ $name == *=* ]]; then hasval=1; val=${name#*=}; name=${name%%=*}; fi
+        case $name in
+            hns|autoremove)
+                [ "$hasval" -eq 1 ] || val=true
+                ;;
+            mountroot|account|container|suffix|archiveid|mdt|userid|maxretries)
+                if [ "$hasval" -eq 0 ]; then val=${T[i + 1]-}; i=$((i + 1)); fi
+                ;;
+            *) continue ;;
+        esac
+        case $name in
+            mountroot) MOUNT_ROOT=${val%/} ;;
+            account) ACCOUNT=$val ;;
+            container) CONTAINER=$val ;;
+            suffix) SUFFIX=$val ;;
+            archiveid) ARCHIVE_ID=$val ;;
+            hns) [ "$val" = true ] && HNS=1 ;;
+            autoremove) [ "$val" = true ] && AUTOREMOVE=1 ;;
+        esac
+    done
+
+    [ -n "$ACCOUNT" ] || die "no -account in the ExecStart line of $UNIT_FILE"
+    [ -n "$CONTAINER" ] || die "no -container in the ExecStart line of $UNIT_FILE"
+    [ -n "$MOUNT_ROOT" ] || die "empty -mountroot in $UNIT_FILE"
+
+    SERVICE_LOG=$(grep -E '^[[:space:]]*Standard(Output|Error)=(append|file|truncate):' "$UNIT_FILE" | head -n 1 | sed 's/^[^:]*://')
+}
+
+while getopts "u:d:w:r:RkCLh" opt; do
     case $opt in
-        a) ACCOUNT=$OPTARG ;;
-        c) CONTAINER=$OPTARG ;;
-        m) MOUNT_ROOT=${OPTARG%/} ;;
+        u) UNIT_FILE=$OPTARG ;;
         d) BASE_DIR=${OPTARG%/} ;;
-        s) SUFFIX=$OPTARG ;;
-        i) ARCHIVE_ID=$OPTARG ;;
         w) WAIT=$OPTARG ;;
         r) TMP_REPEATS=$OPTARG ;;
-        A) AUTOREMOVE=1 ;;
         R) RISKY=1 ;;
         k) KEEP=1 ;;
         C) CLEAN_BLOBS=1 ;;
@@ -69,20 +119,24 @@ while getopts "a:c:m:d:s:i:w:r:ARkCLh" opt; do
     esac
 done
 
-if [ -z "$ACCOUNT" ] || [ -z "$CONTAINER" ]; then
-    usage
-    exit 2
-fi
-for cmd in lfs azcopy stat sha256sum find xargs timeout; do
-    command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: '$cmd' not found in PATH"; exit 2; }
+read_unit
+
+for cmd in lfs stat sha256sum find xargs timeout; do
+    command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' not found in PATH"
 done
+[ -x "$AZCOPY" ] || die "azcopy not found at $AZCOPY (set the AZCOPY environment variable to its location)"
+[ -d "$MOUNT_ROOT" ] || die "mount root '$MOUNT_ROOT' from $UNIT_FILE is not a directory on this host"
+UNIT_NAME=$(basename "$UNIT_FILE")
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl is-active --quiet "$UNIT_NAME" || die "service $UNIT_NAME is not running (start it first)"
+fi
 
 STAMP=$(date +%Y%m%d_%H%M%S)
 TEST_NAME="lasync_test_${STAMP}_$$"
 TEST_DIR="${BASE_DIR:-$MOUNT_ROOT}/$TEST_NAME"
 case "$TEST_DIR" in
     "$MOUNT_ROOT"/*) ;;
-    *) echo "ERROR: $TEST_DIR is not under the mount root $MOUNT_ROOT"; exit 2 ;;
+    *) die "$TEST_DIR is not under the mount root $MOUNT_ROOT" ;;
 esac
 REL=${TEST_DIR#"$MOUNT_ROOT"/}
 CONTAINER_URL="https://${ACCOUNT}.${SUFFIX}/${CONTAINER}"
@@ -119,7 +173,7 @@ op() {
 
 # Writes "<name relative to the test folder><TAB><size>" for every blob under the test folder.
 list_blobs() {
-    azcopy ls "$CONTAINER_URL/$REL" --machine-readable 2>>"$LOG" \
+    "$AZCOPY" ls "$CONTAINER_URL/$REL" --machine-readable 2>>"$LOG" \
         | sed -n 's#^INFO: \(.*\);  Content Length: \([0-9]*\)$#\1\t\2#p' \
         | awk -F'\t' -v p="$REL/" '{ n = $1; if (index(n, p) == 1) n = substr(n, length(p) + 1); print n "\t" $2 }' \
         > "$LIST"
@@ -296,16 +350,23 @@ make_file() { # make_file <path> <size>
 }
 
 say "LustreAzureSync manual test"
+say "  settings from  : $UNIT_FILE"
+say "  account        : $ACCOUNT   container: $CONTAINER   suffix: $SUFFIX"
+say "  mount root     : $MOUNT_ROOT   hns: $HNS   autoremove: $AUTOREMOVE   archive id: $ARCHIVE_ID"
 say "  test directory : $TEST_DIR"
 say "  blob prefix    : $CONTAINER_URL/$REL"
 say "  results        : $RESULTS_DIR"
-say "  autoremove     : $AUTOREMOVE   risky names: $RISKY"
+say "  risky names    : $RISKY"
 
-if ! pgrep -f LustreAzureSync >/dev/null 2>&1; then
-    note "no LustreAzureSync process found on this host - checks will fail unless it runs elsewhere"
+if [ -n "$SERVICE_LOG" ] && [ -r "$SERVICE_LOG" ]; then
+    SERVICE_LOG_START=$(stat -c %s "$SERVICE_LOG")
+    say "  service log    : $SERVICE_LOG (warnings for this test are collected at the end)"
+else
+    SERVICE_LOG=""
+    note "service log not readable, LustreAzureSync warnings will not be collected"
 fi
 if [ "$DO_LOGIN" -eq 1 ]; then
-    azcopy login --identity >>"$LOG" 2>&1 || note "azcopy login --identity failed (use -L if already logged in)"
+    "$AZCOPY" login --identity >>"$LOG" 2>&1 || note "azcopy login --identity failed (use -L if already logged in)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -438,7 +499,7 @@ if [ "$AUTOREMOVE" -eq 1 ]; then
     add_absent "crazy_dirs/moved_c"
 else
     say "  without -autoremove the blob of a deleted regular file is expected to stay;"
-    say "  recursive removal of a populated directory is only tested with -A"
+    say "  recursive removal of a populated directory is only tested when the unit uses -autoremove"
     add_check file "crazy_files/plain.txt"
 fi
 run_checks "Phase 3 results: deletions followed in the container"
@@ -454,6 +515,17 @@ cp "$LIST" "$RESULTS_DIR/blob_listing_final.tsv"
 say "  Lustre tree : $RESULTS_DIR/lustre_tree_final.txt"
 say "  Blob listing: $RESULTS_DIR/blob_listing_final.tsv"
 
+if [ -n "$SERVICE_LOG" ]; then
+    sleep "$POLL"
+    tail -c +"$((SERVICE_LOG_START + 1))" "$SERVICE_LOG" 2>/dev/null | grep -F "$TEST_NAME" > "$RESULTS_DIR/service_log_test_lines.log"
+    grep -E ' (WARN|ERROR) ' "$RESULTS_DIR/service_log_test_lines.log" > "$RESULTS_DIR/service_log_warnings.log"
+    WARNINGS=$(wc -l < "$RESULTS_DIR/service_log_warnings.log")
+    if [ "$WARNINGS" -eq 0 ]; then
+        pass "LustreAzureSync logged no warnings or errors for the test folder"
+    else
+        fail "LustreAzureSync logged $WARNINGS warning/error lines for the test folder (see $RESULTS_DIR/service_log_warnings.log)"
+    fi
+fi
 if [ "$KEEP" -eq 0 ]; then
     say "  removing $TEST_DIR from Lustre (use -k to keep it)"
     rm -rf "$TEST_DIR"
@@ -461,9 +533,9 @@ fi
 if [ "$CLEAN_BLOBS" -eq 1 ]; then
     say "  removing test blobs from the container"
     sleep "$POLL"
-    azcopy rm "$CONTAINER_URL/$REL" --recursive >>"$LOG" 2>&1 || note "azcopy rm failed, see $LOG"
+    "$AZCOPY" rm "$CONTAINER_URL/$REL" --recursive >>"$LOG" 2>&1 || note "azcopy rm failed, see $LOG"
 else
-    note "test blobs remain under $CONTAINER_URL/$REL (rerun with -C or: azcopy rm '$CONTAINER_URL/$REL' --recursive)"
+    note "test blobs remain under $CONTAINER_URL/$REL (rerun with -C or: $AZCOPY rm '$CONTAINER_URL/$REL' --recursive)"
 fi
 
 say ""
