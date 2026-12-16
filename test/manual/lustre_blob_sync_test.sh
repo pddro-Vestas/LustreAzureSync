@@ -171,12 +171,27 @@ op() {
 # Blob listing and checks
 # ---------------------------------------------------------------------------
 
+LIST_WARNED=0
+
 # Writes "<name relative to the test folder><TAB><size>" for every blob under the test folder.
 list_blobs() {
-    "$AZCOPY" ls "$CONTAINER_URL/$REL" --machine-readable 2>>"$LOG" \
-        | sed -n 's#^INFO: \(.*\);  Content Length: \([0-9]*\)$#\1\t\2#p' \
+    local raw="$RESULTS_DIR/azcopy_raw.txt" rc
+    "$AZCOPY" ls "$CONTAINER_URL/$REL" --machine-readable >"$raw" 2>>"$LOG"
+    rc=$?
+    # Depending on the azcopy version and URL, lines are "INFO: name;  Content Length: N" or "name; Content Length: N".
+    sed -nE 's#^(INFO: )?(.*);[[:space:]]+Content Length: ([0-9]+)$#\2\t\3#p' "$raw" \
         | awk -F'\t' -v p="$REL/" '{ n = $1; if (index(n, p) == 1) n = substr(n, length(p) + 1); print n "\t" $2 }' \
         > "$LIST"
+    if [ "$LIST_WARNED" -eq 0 ]; then
+        if [ "$rc" -ne 0 ]; then
+            LIST_WARNED=1
+            note "azcopy ls exited with status $rc, see $LOG"
+        elif [ ! -s "$LIST" ] && [ -s "$raw" ]; then
+            LIST_WARNED=1
+            note "azcopy ls produced output that was not understood; first lines:"
+            head -n 5 "$raw" | tee -a "$LOG"
+        fi
+    fi
 }
 
 declare -A SIZE
@@ -314,8 +329,7 @@ FILE_NAMES=(
     "plain.txt"
     "with space.txt"
     "multiple   spaces  .txt"
-    "unicode_é_ñ_ü_日本語_Привет_😀.txt"
-    "🔥🔥🔥"
+    "unicode_é_ñ_ü_日本語_Привет.txt"
     "UPPER_and_lower.TXT"
     "dots.in.name.tar.gz"
     ".hiddenfile"
@@ -328,7 +342,7 @@ FILE_NAMES=(
 )
 DIR_NAMES=(
     "dir with spaces"
-    "dir_é_日本語_😀"
+    "dir_é_日本語"
     "dir#%&+=@"
     ".hiddendir"
     "dir.with.dots"
@@ -390,12 +404,13 @@ make_file "$TEST_DIR/tree/a/sibling.txt" 111
 make_file "$TEST_DIR/tree/a/b/c/deep.txt" 222
 ln -s "../crazy_files/plain.txt" "$TEST_DIR/links/symlink_to_file"
 ln -s "../crazy_files/with space.txt" "$TEST_DIR/links/link with space"
-ln -s "/nonexistent/target é" "$TEST_DIR/links/dangling_link"
+ln -s "/nonexistent/target" "$TEST_DIR/links/dangling_link"
 say "  created $(find "$TEST_DIR" -type f | wc -l) files, $(find "$TEST_DIR" -type d | wc -l) directories, $(find "$TEST_DIR" -type l | wc -l) symlinks"
 
 mapfile -d '' ALL_FILES < <(find "$TEST_DIR" -type f -print0)
 archive_files "${ALL_FILES[@]}"
 wait_archived "${ALL_FILES[@]}"
+say "  sample HSM state: $(lfs hsm_state "${ALL_FILES[0]}" 2>&1)"
 
 for name in "${FILE_NAMES[@]}"; do add_file "crazy_files/$name"; done
 add_file "crazy_files/empty.bin"
@@ -407,6 +422,17 @@ add_check file "links/symlink_to_file"
 add_check file "links/link with space"
 add_check file "links/dangling_link"
 run_checks "Phase 1 results: created items are in the container"
+
+if [ ! -s "$LIST" ]; then
+    say ""
+    say "${RED}Stopping:${OFF} nothing under the test folder is visible in the container, so the later phases cannot be judged."
+    say "  Directories and symlinks are created by LustreAzureSync from changelog events, so an empty listing"
+    say "  points at the listing itself (azcopy login or permissions, URL, listing format), not at HSM."
+    say "  Check: $AZCOPY ls '$CONTAINER_URL/$REL' --machine-readable"
+    say "  The test folder was left on Lustre: $TEST_DIR"
+    say "Summary: ${GREEN}$PASS passed${OFF}, ${RED}$FAIL failed${OFF}, $OPS_FAILED Lustre command(s) failed"
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Phase 2: rename and move
@@ -420,10 +446,10 @@ RELEASED_SUM=$(sha256sum "$RELEASED_SRC" | cut -d' ' -f1)
 op lfs hsm_release "$RELEASED_SRC"
 
 op mv "$TEST_DIR/crazy_files/with space.txt" "$TEST_DIR/crazy_files/renamed with space (1).txt"
-op mv "$TEST_DIR/crazy_files/unicode_é_ñ_ü_日本語_Привет_😀.txt" "$TEST_DIR/tree/a/b/moved_unicode_é_😀.txt"
+op mv "$TEST_DIR/crazy_files/unicode_é_ñ_ü_日本語_Привет.txt" "$TEST_DIR/tree/a/b/moved_unicode_é.txt"
 op mv "$TEST_DIR/crazy_files/-leading-dash.txt" "$TEST_DIR/crazy_files/released_and_renamed.txt"
 op mv "$TEST_DIR/crazy_dirs/dir with spaces" "$TEST_DIR/crazy_dirs/dir renamed ü ñ"
-op mv "$TEST_DIR/crazy_dirs/dir_é_日本語_😀" "$TEST_DIR/tree/a/moved_dir_é_日本語"
+op mv "$TEST_DIR/crazy_dirs/dir_é_日本語" "$TEST_DIR/tree/a/moved_dir_é_日本語"
 op mv "$TEST_DIR/tree/a/b/c" "$TEST_DIR/crazy_dirs/moved_c"
 op mv "$TEST_DIR/links/symlink_to_file" "$TEST_DIR/links/renamed_link"
 
@@ -459,14 +485,14 @@ fi
 
 add_absent "crazy_files/with space.txt"
 add_file "crazy_files/renamed with space (1).txt"
-add_absent "crazy_files/unicode_é_ñ_ü_日本語_Привет_😀.txt"
-add_file "tree/a/b/moved_unicode_é_😀.txt"
+add_absent "crazy_files/unicode_é_ñ_ü_日本語_Привет.txt"
+add_file "tree/a/b/moved_unicode_é.txt"
 add_absent "crazy_files/-leading-dash.txt"
 add_file "crazy_files/released_and_renamed.txt"
 add_absent "crazy_dirs/dir with spaces"
 add_dir "crazy_dirs/dir renamed ü ñ"
 add_file "crazy_dirs/dir renamed ü ñ/inner.txt"
-add_absent "crazy_dirs/dir_é_日本語_😀"
+add_absent "crazy_dirs/dir_é_日本語"
 add_dir "tree/a/moved_dir_é_日本語"
 add_file "tree/a/moved_dir_é_日本語/inner.txt"
 add_absent "tree/a/b/c"

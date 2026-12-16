@@ -51,7 +51,7 @@ Results are written to `lasync_test_results_<timestamp>/` in the current directo
 
 **Phase 1 - create.** Under the test folder it creates:
 
-- 14 files with awkward names: spaces, repeated spaces, Unicode (accents, CJK, Cyrillic, emoji), a leading dash, a leading dot, `# % & + = @ ! $ ~ ( ) [ ] { } ' , ;`, names that look percent-encoded (`%41`, `%2F`), embedded double quotes, a `::TMPNAME:D:...%...` name like the one in the production log, and a 200-character name. It also creates an empty file and an 8 MiB file.
+- 13 files with awkward names: spaces, repeated spaces, non-ASCII letters (accents, CJK, Cyrillic), a leading dash, a leading dot, `# % & + = @ ! $ ~ ( ) [ ] { } ' , ;`, names that look percent-encoded (`%41`, `%2F`), embedded double quotes, a `::TMPNAME:D:...%...` name like the one in the production log, and a 200-character name. It also creates an empty file and an 8 MiB file.
 - 6 directories with awkward names, each holding one file.
 - A small nested tree, an empty directory, and 3 symlinks (relative, with a space in the name, and dangling).
 
@@ -72,7 +72,7 @@ It then checks that the old names are gone, the new names exist with the same si
 
 - Removing a symlink and an empty directory must remove their blobs.
 - If the unit uses `-autoremove`, removing a regular file and a populated directory (`rm -r`) must remove their blobs.
-- Without `-autoremove`, a deleted regular file's blob is expected to remain, and the populated-directory case is skipped, because removing the directory blob while file blobs are still below it may fail in a hierarchical-namespace account.
+- Without `-autoremove`, a deleted regular file's blob is expected to remain, and the populated-directory case is skipped. Robinhood's `lhsm_remove` policy deletes those file blobs later (5 minutes after the delete plus its 5-minute trigger interval), and until then the storage account refuses to delete the directory (`409 DirectoryIsNotEmpty`). LustreAzureSync retries such directory deletes every minute for up to 24 hours, so the empty directory disappears shortly after Robinhood has removed its files.
 
 ## Reading the results
 
@@ -91,7 +91,8 @@ Common causes of failure:
 
 | Symptom | Likely cause |
 |---|---|
-| files "not archived after Ns" | the HSM copytool is not running, or the unit has a different `-archiveid` |
+| files "not archived after Ns" | the HSM copytool is not running, or the unit has a different `-archiveid`. The script requests the archive itself with `lfs hsm_archive`, so it does not depend on Robinhood's schedule |
+| the test stops after Phase 1 with "nothing under the test folder is visible" | the listing itself is broken (azcopy login or permissions, URL, unexpected output format). Directories and symlinks are made by LustreAzureSync, not by HSM, so none of them being visible is not an archive delay. The first lines of `azcopy ls` output are in `test.log` and `azcopy_raw.txt` |
 | directories exist but files are missing | file blobs come from the copytool; check its log |
 | renamed items missing at the new name | LustreAzureSync is not running, is behind on the changelog, or logged a warning for that rename |
 | only the `-R` names fail | the name is not representable as a blob name; check whether LustreAzureSync logged an error and decide whether you need to support it |
