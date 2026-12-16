@@ -17,6 +17,7 @@ WAIT=180
 POLL=5
 KEEP=0
 RISKY=0
+EXTREME=0
 CLEAN_BLOBS=0
 DO_LOGIN=1
 TMP_REPEATS=20
@@ -43,7 +44,8 @@ Options:
   -u FILE       service unit file                          [default: $UNIT_FILE]
   -d DIR        directory under the mount root to create the test folder in [default: the mount root]
   -w SECONDS    how long to wait for each sync step        [default: $WAIT]
-  -R            also test risky names (?, *, backslash, trailing dot, <>|)
+  -R            also test risky names (?, *, <>|)
+  -X            also test names that Azure rewrites (backslash, trailing dot); these are expected to fail
   -r N          number of temporary-directory renames to repeat [default: $TMP_REPEATS]
   -k            keep the test directory on Lustre when finished
   -C            delete the test blobs from the container when finished
@@ -104,13 +106,14 @@ read_unit() {
     SERVICE_LOG=$(grep -E '^[[:space:]]*Standard(Output|Error)=(append|file|truncate):' "$UNIT_FILE" | head -n 1 | sed 's/^[^:]*://')
 }
 
-while getopts "u:d:w:r:RkCLh" opt; do
+while getopts "u:d:w:r:RXkCLh" opt; do
     case $opt in
         u) UNIT_FILE=$OPTARG ;;
         d) BASE_DIR=${OPTARG%/} ;;
         w) WAIT=$OPTARG ;;
         r) TMP_REPEATS=$OPTARG ;;
         R) RISKY=1 ;;
+        X) EXTREME=1 ;;
         k) KEEP=1 ;;
         C) CLEAN_BLOBS=1 ;;
         L) DO_LOGIN=0 ;;
@@ -396,11 +399,13 @@ if [ "$RISKY" -eq 1 ]; then
     FILE_NAMES+=(
         "question?mark.txt"
         "star*.txt"
-        'back\slash.txt'
-        "trailing_dot."
         "pipe|and<angle>.txt"
     )
-    DIR_NAMES+=("dir?question" 'dir\backslash')
+    DIR_NAMES+=("dir?question")
+fi
+if [ "$EXTREME" -eq 1 ]; then
+    FILE_NAMES+=('back\slash.txt' "trailing_dot.")
+    DIR_NAMES+=('dir\backslash')
 fi
 
 make_file() { # make_file <path> <size>
@@ -414,7 +419,7 @@ say "  mount root     : $MOUNT_ROOT   hns: $HNS   autoremove: $AUTOREMOVE   arch
 say "  test directory : $TEST_DIR"
 say "  blob prefix    : $CONTAINER_URL/$REL"
 say "  results        : $RESULTS_DIR"
-say "  risky names    : $RISKY"
+say "  risky names    : $RISKY   rewritten names (-X): $EXTREME"
 
 if [ -n "$SERVICE_LOG" ] && [ -r "$SERVICE_LOG" ]; then
     SERVICE_LOG_START=$(stat -c %s "$SERVICE_LOG")
@@ -611,7 +616,10 @@ fi
 if [ "$CLEAN_BLOBS" -eq 1 ]; then
     say "  removing test blobs from the container"
     sleep "$POLL"
-    "$AZCOPY" rm "$CONTAINER_URL/$REL" --recursive >>"$LOG" 2>&1 || note "azcopy rm failed, see $LOG"
+    if ! RM_OUT=$("$AZCOPY" rm "$CONTAINER_URL/$REL" --recursive 2>&1); then
+        note "azcopy rm failed, last lines of its output:"
+        echo "$RM_OUT" | tail -n 8 | tee -a "$LOG"
+    fi
 else
     note "test blobs remain under $CONTAINER_URL/$REL (rerun with -C or: $AZCOPY rm '$CONTAINER_URL/$REL' --recursive)"
 fi

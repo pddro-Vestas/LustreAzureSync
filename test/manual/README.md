@@ -33,7 +33,8 @@ The settings from the unit decide the expectations: with `-autoremove` in the un
 |---|---|
 | `-u FILE` | service unit file to read (default `/lib/systemd/system/lustremetasync.service`) |
 | `-d DIR` | create the test folder under this directory instead of the mount root |
-| `-R` | also test risky names: `?`, `*`, backslash, trailing dot, `<>\|` |
+| `-R` | also test risky names: `?`, `*`, `<>\|` |
+| `-X` | also test names that Azure rewrites: a backslash in a file or directory name, and a trailing dot. These are expected to fail (see below) |
 | `-w SECONDS` | how long to wait for each step (default 180) |
 | `-r N` | repetitions of the temporary-directory rename pattern (default 20) |
 | `-k` | keep the test folder on Lustre |
@@ -95,7 +96,9 @@ Common causes of failure:
 | the test stops after Phase 1 with "nothing under the test folder is visible" | the listing itself is broken (azcopy login or permissions, URL, unexpected output format). Directories and symlinks are made by LustreAzureSync, not by HSM, so none of them being visible is not an archive delay. The first lines of `azcopy ls` output are in `test.log` and `azcopy_raw.txt` |
 | directories exist but files are missing | file blobs come from the copytool; check its log |
 | renamed items missing at the new name | LustreAzureSync is not running, is behind on the changelog, or logged a warning for that rename |
+| only the `-X` names fail | expected. In a hierarchical-namespace account Azure rewrites these names (a backslash is treated as a path separator and a trailing dot is dropped), so the blob does not exist under the literal name that Lustre uses. Check the listing for the rewritten name |
 | only the `-R` names fail | the name is not representable as a blob name; check whether LustreAzureSync logged an error and decide whether you need to support it |
+| `azcopy rm failed` at the end | the identity lacks delete permission, or the path is a directory that azcopy cannot remove; the last lines of its output are printed. Remove the folder by hand with the printed command |
 | names appear percent-encoded in `listing_*.tsv` | `azcopy ls` escapes them; the comparison then reports a mismatch even though the blob is right |
 | a deleted file's blob remains | expected unless LustreAzureSync runs with `-autoremove` (the script follows the unit, so check the unit file) |
 
