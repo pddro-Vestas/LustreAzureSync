@@ -12,6 +12,8 @@ permissions:
 
 env:
   GO_VERSION: '1.27.4'
+  # Lustre client version to build against (must match the clients you deploy to).
+  LUSTRE_VERSION: '2.15.8_39_g2d32b59'
 
 jobs:
   build:
@@ -36,19 +38,12 @@ jobs:
 
       - name: Install Lustre client development files
         run: |
-          cat > /etc/yum.repos.d/amlfs.repo <<'EOF'
-          [amlfs-el9-yum]
-          name=amlfs-el9-yum
-          baseurl=https://packages.microsoft.com/yumrepos/amlfs-el9/
-          repo_gpgcheck=0
-          gpgcheck=0
-          enabled=1
-          EOF
-          # Latest devel package; its name embeds the Lustre version.
-          devel=$(dnf repoquery --repo amlfs-el9-yum --qf '%{name}\n' 'lustre-client-*-devel' | sort -V | tail -1)
-          echo "using $devel"
+          # Download the RPMs directly: the repo metadata (repomd.xml) returns 403 to GitHub-hosted runners.
+          base=https://packages.microsoft.com/yumrepos/amlfs-el9/Packages/l
           mkdir /tmp/lustre && cd /tmp/lustre
-          dnf download --repo amlfs-el9-yum "$devel" "${devel%-devel}"
+          for pkg in "lustre-client-${LUSTRE_VERSION}-1-1.el9.x86_64.rpm" "lustre-client-${LUSTRE_VERSION}-devel-1-1.el9.x86_64.rpm"; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -O "$base/$pkg"
+          done
           # Extract only the headers and liblustreapi; no kernel modules are needed to compile.
           for rpm in *.rpm; do (cd / && rpm2cpio "/tmp/lustre/$rpm" | cpio -idm --quiet); done
           ldconfig
