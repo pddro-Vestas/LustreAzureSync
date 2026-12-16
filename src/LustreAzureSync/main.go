@@ -631,7 +631,11 @@ func renme_copyblob(rec *llapi.ChangelogRecord) {
 		var wg sync.WaitGroup
 
 		slog.Info("Moving archived files in BLOB storage")
-		move_blob(sname, tname, false)
+		// move the directory marker if it exists, then make sure the target marker exists
+		// (the source marker is missing for directories that were never synced, such as
+		// temporary directories that were renamed before their mkdir was processed)
+		move_blob(sname, tname, true)
+		create_dir(tname)
 		dirprefix := sname + "/"
 		counter := 0
 		pager := client.NewListBlobsFlatPager(containerName, &azblob.ListBlobsFlatOptions{
