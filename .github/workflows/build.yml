@@ -12,8 +12,8 @@ permissions:
 
 env:
   GO_VERSION: '1.27.4'
-  # Lustre client version to build against (must match the clients you deploy to).
-  LUSTRE_VERSION: '2.15.8_39_g2d32b59'
+  # Lustre release tag from https://github.com/lustre/lustre-release to build liblustreapi from.
+  LUSTRE_REF: 'v2_17_90'
 
 jobs:
   build:
@@ -25,9 +25,10 @@ jobs:
     steps:
       - name: Install build tools
         run: |
-          dnf install -y gcc git tar make rpm cpio dnf-plugins-core pkgconf-pkg-config
-          # Runtime libraries liblustreapi links against; needed by the linker.
-          dnf install -y zlib libyaml libselinux libnl3 libmount openssl-libs
+          dnf install -y dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf install -y gcc git tar make autoconf automake libtool flex bison perl python3 diffutils \
+            pkgconf-pkg-config libyaml-devel zlib-devel libnl3-devel libselinux-devel openssl-devel libmount-devel
 
       - uses: actions/checkout@v4
         with:
@@ -36,18 +37,58 @@ jobs:
       - name: Mark workspace as safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Install Lustre client development files
+      # ---------------------------------------------------------------------------
+      # ALTERNATIVE: use the Azure Managed Lustre (amlfs) el9 packages instead of
+      # building Lustre from source. To switch, replace the three steps below
+      # ("Restore Lustre client build cache", "Build Lustre client libraries from
+      # source" and "Install Lustre client libraries") with this step and set
+      # LUSTRE_VERSION to the version of the clients you deploy to.
+      #
+      # The RPMs are downloaded directly because repodata/repomd.xml returned 403 to
+      # GitHub-hosted runners, so `dnf install` from the repo does not work in CI.
+      # Also add `rpm cpio` to the "Install build tools" packages.
+      #
+      # - name: Install Lustre client development files (amlfs packages)
+      #   env:
+      #     LUSTRE_VERSION: '2.15.8_39_g2d32b59'
+      #   run: |
+      #     # Runtime libraries liblustreapi links against; needed by the linker.
+      #     dnf install -y zlib libyaml libselinux libnl3 libmount openssl-libs
+      #     base=https://packages.microsoft.com/yumrepos/amlfs-el9/Packages/l
+      #     mkdir /tmp/lustre && cd /tmp/lustre
+      #     for pkg in "lustre-client-${LUSTRE_VERSION}-1-1.el9.x86_64.rpm" "lustre-client-${LUSTRE_VERSION}-devel-1-1.el9.x86_64.rpm"; do
+      #       curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -O "$base/$pkg"
+      #     done
+      #     # Extract only the headers and liblustreapi; no kernel modules are needed to compile.
+      #     for rpm in *.rpm; do (cd / && rpm2cpio "/tmp/lustre/$rpm" | cpio -idm --quiet); done
+      #     ldconfig
+      #     ls /usr/include/lustre/lustreapi.h
+      # ---------------------------------------------------------------------------
+
+      - name: Restore Lustre client build cache
+        id: lustre-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/lustre-stage
+          key: lustre-${{ env.LUSTRE_REF }}-el9
+
+      - name: Build Lustre client libraries from source
+        if: steps.lustre-cache.outputs.cache-hit != 'true'
         run: |
-          # Download the RPMs directly: the repo metadata (repomd.xml) returns 403 to GitHub-hosted runners.
-          base=https://packages.microsoft.com/yumrepos/amlfs-el9/Packages/l
-          mkdir /tmp/lustre && cd /tmp/lustre
-          for pkg in "lustre-client-${LUSTRE_VERSION}-1-1.el9.x86_64.rpm" "lustre-client-${LUSTRE_VERSION}-devel-1-1.el9.x86_64.rpm"; do
-            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -O "$base/$pkg"
-          done
-          # Extract only the headers and liblustreapi; no kernel modules are needed to compile.
-          for rpm in *.rpm; do (cd / && rpm2cpio "/tmp/lustre/$rpm" | cpio -idm --quiet); done
+          git clone --depth 1 --branch "$LUSTRE_REF" https://github.com/lustre/lustre-release.git /tmp/lustre-release
+          cd /tmp/lustre-release
+          sh autogen.sh
+          # Userspace only: no kernel modules or servers are needed for liblustreapi and its headers.
+          ./configure --enable-client --disable-server --disable-modules --disable-tests \
+            --disable-gss --disable-crypto --prefix=/usr --libdir=/usr/lib64
+          make -j"$(nproc)"
+          make install DESTDIR=/tmp/lustre-stage
+
+      - name: Install Lustre client libraries
+        run: |
+          cp -a /tmp/lustre-stage/usr/. /usr/
           ldconfig
-          ls /usr/include/lustre/lustreapi.h
+          ls /usr/include/lustre/lustreapi.h /usr/lib64/liblustreapi.so
 
       - uses: actions/setup-go@v5
         with:

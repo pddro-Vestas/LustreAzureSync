@@ -3,7 +3,7 @@ Lustre to Azure Object Storage synchronisation
 
 ## Download a prebuilt binary
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) builds the binary on AlmaLinux 9 (x86_64) against the latest Azure Managed Lustre client headers.
+[`.github/workflows/build.yml`](.github/workflows/build.yml) builds the binary on AlmaLinux 9 (x86_64). It compiles the userspace `liblustreapi` and headers from the upstream [lustre-release](https://github.com/lustre/lustre-release) tag set in `LUSTRE_REF` (currently `v2_17_90`) and links the Go code against them. The result is cached per tag, so only the first run (or a tag change) pays for the Lustre build.
 
 - Every push to `main`, pull request and manual run uploads a `LustreAzureSync-linux-amd64-el9` artifact (Actions tab > run > Artifacts).
 - Pushing a tag such as `v1.0.5` also publishes a GitHub Release with `LustreAzureSync-linux-amd64-el9.tar.gz` and its `.sha256`:
@@ -14,7 +14,9 @@ curl -LO https://github.com/pddro-Vestas/LustreAzureSync/releases/latest/downloa
 tar -xzf LustreAzureSync-linux-amd64-el9.tar.gz
 ```
 
-The binary links dynamically to `liblustreapi`, so the target host needs the Lustre client installed. If your client was built from a different Lustre version or you are not on EL9, build from source as below.
+The binary links dynamically to `liblustreapi.so.1`, so the target host needs a Lustre client installed. To build against a different Lustre version, change `LUSTRE_REF` in the workflow (the Go bindings were checked against 2.15.8 and 2.17.90), or build from source as below.
+
+> **Switching back to the Azure Managed Lustre packages:** the workflow originally installed `lustre-client` and `lustre-client-devel` from the Azure Managed Lustre el9 repo instead of building Lustre. That step is kept, commented out, in [`build.yml`](.github/workflows/build.yml) (look for "ALTERNATIVE"). To use it, replace the three source-build steps with it and set `LUSTRE_VERSION` to the version your clients run. It downloads the RPMs by URL because the repo metadata returned HTTP 403 to GitHub-hosted runners.
 
 ## Build
 

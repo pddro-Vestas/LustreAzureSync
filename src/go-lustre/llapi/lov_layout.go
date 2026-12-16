@@ -48,6 +48,19 @@ struct lu_fid *_lov_user_ost_fid(struct lov_user_ost_data *luod) {
         return &luod->l_ost_oi.oi_fid;
 }
 
+// cgo cannot reach members of anonymous unions, which newer Lustre uses for l_ost_gen.
+__u32 _lov_user_ost_gen(struct lov_user_ost_data *luod) {
+        return luod->l_ost_gen;
+}
+
+// The stripe pattern parameter is an int in older Lustre and an enum in newer
+// versions, so let the C compiler do the conversion.
+int _file_open_pool(const char *name, int flags, int mode, unsigned long long stripe_size,
+                    int stripe_offset, int stripe_count, int stripe_pattern, char *pool_name) {
+        return llapi_file_open_pool(name, flags, mode, stripe_size, stripe_offset,
+                                    stripe_count, stripe_pattern, pool_name);
+}
+
 */
 import "C"
 
@@ -116,7 +129,7 @@ func layoutFromLum(lum *C.struct_lov_user_md_v1) (*DataLayout, error) {
 			if cobj == nil {
 				break
 			}
-			o.Gen = int(cobj.l_ost_gen)
+			o.Gen = int(C._lov_user_ost_gen(cobj))
 			o.Index = int(cobj.l_ost_idx)
 			cfid := C._lov_user_ost_fid(cobj)
 			o.Object = *fromCFid(cfid)
@@ -213,7 +226,7 @@ func FileOpenPool(name string, flags int, mode uint32, layout *DataLayout) (int,
 		defer C.free(unsafe.Pointer(cPoolName))
 	}
 
-	fd, err := C.llapi_file_open_pool(cName, C.int(flags), C.int(mode), C.ulonglong(layout.StripeSize), C.int(layout.StripeOffset), C.int(layout.StripeCount), C.int(layout.StripePattern), cPoolName)
+	fd, err := C._file_open_pool(cName, C.int(flags), C.int(mode), C.ulonglong(layout.StripeSize), C.int(layout.StripeOffset), C.int(layout.StripeCount), C.int(layout.StripePattern), cPoolName)
 	if err := isError(fd, err); err != nil {
 		return 0, err
 	}
