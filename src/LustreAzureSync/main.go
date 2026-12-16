@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"sync"
 	"sync/atomic"
 
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -53,6 +55,8 @@ type lfsent struct {
 var dirLookup = make(map[string]lfsent)
 var symlinkLookup = make(map[string]lfsent)
 
+const maxPathDepth = 4096
+
 func getPath(name string, fid string) (string, error) {
 	path := name
 
@@ -61,7 +65,12 @@ func getPath(name string, fid string) (string, error) {
 		msg := fmt.Sprintf("failed to find fid %s [ name='%s' ]", fid, name)
 		return "", errors.New(msg)
 	}
-	for f := fid; f != rootFid; f = e.parent {
+	// the depth limit guards against a parent cycle in dirLookup, which would otherwise loop forever
+	for depth, f := 0, fid; f != rootFid; f = e.parent {
+		if depth++; depth > maxPathDepth {
+			msg := fmt.Sprintf("path too deep or cyclic for fid %s [ name='%s' ]", fid, name)
+			return "", errors.New(msg)
+		}
 		e, ok = dirLookup[f]
 		if !ok {
 			msg := fmt.Sprintf("failed to find fid %s [ name='%s', path='%s' ]", fid, name, path)
@@ -71,6 +80,11 @@ func getPath(name string, fid string) (string, error) {
 	}
 
 	return path, nil
+}
+
+func isNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
 }
 
 func get_meta(fname string) (_ map[string]*string, err error) {
@@ -114,14 +128,14 @@ func get_meta(fname string) (_ map[string]*string, err error) {
 	return meta, nil
 }
 
-// Retry function with backoff
+// Retry function with backoff. A 404 is never retried because it will not change.
 func retry(fn func() error) error {
 	for i := 0; i < maxRetries; i++ {
 		err := fn()
 		if err == nil {
 			return nil
 		}
-		if i == maxRetries-1 {
+		if i == maxRetries-1 || isNotFound(err) {
 			return err
 		}
 		backoff := time.Duration(i+1) * time.Second
@@ -139,7 +153,11 @@ func delete_blob(path string) {
 			return err
 		})
 		if err != nil {
-			slog.Warn("Failed to delete object", "path", path, "error", err)
+			if isNotFound(err) {
+				slog.Debug("Object already absent from storage", "path", path)
+			} else {
+				slog.Warn("Failed to delete object", "path", path, "error", err)
+			}
 		}
 	}
 }
@@ -183,6 +201,7 @@ func set_metadata(name string) {
 		blobClient, err := blob.NewClient(blobUrl, cred, nil)
 		if err != nil {
 			slog.Warn("Failed to get blobClient", "name", name, "error", err)
+			return
 		}
 		_, err = blobClient.SetMetadata(ctx, meta, nil)
 		if err != nil {
@@ -220,7 +239,7 @@ func unlnk(rec *llapi.ChangelogRecord) {
 
 		delete(symlinkLookup, rec.TargetFid().String())
 
-		slog.Info("unlnk symlink", "idx", rec.TargetFid(), "tname", tname)
+		slog.Info("unlnk symlink", "targetfid", rec.TargetFid(), "tname", tname)
 		delete_blob(tname)
 	} else {
 		if autoRemove == true {
@@ -243,8 +262,11 @@ func unlnk(rec *llapi.ChangelogRecord) {
 
 func create_dir(name string) {
 	meta, err := get_meta(name)
-	if err != nil {
-		slog.Warn("Failed to get metadata for directory", "name", name)
+	if errors.Is(err, fs.ErrNotExist) {
+		// typically a temporary directory that was renamed before this record was processed
+		slog.Debug("Directory no longer exists, not creating", "name", name)
+	} else if err != nil {
+		slog.Warn("Failed to get metadata for directory", "name", name, "error", err)
 	} else {
 		// only create in blob storage if it is a directory on the filesystem
 		if _, ok := meta["hdi_isfolder"]; !ok {
@@ -285,6 +307,9 @@ func mkdir(rec *llapi.ChangelogRecord) {
 }
 
 func rmdir(rec *llapi.ChangelogRecord) {
+	// forget the directory even if its path cannot be resolved, otherwise the entry leaks
+	delete(dirLookup, rec.TargetFid().String())
+
 	tname, err := getPath(rec.Name(), rec.ParentFid().String())
 	if err != nil {
 		slog.Warn("rmdir: Failed to get target path", "name", rec.Name(), "error", err)
@@ -296,7 +321,6 @@ func rmdir(rec *llapi.ChangelogRecord) {
 		return
 	}
 
-	delete(dirLookup, rec.TargetFid().String())
 	slog.Info("rmdir", "idx", rec.Index(), "type", rec.Type(), "targetfid", rec.TargetFid(), "tname", tname, "rec.SourceName()", rec.SourceName(), "rec.Name()", rec.Name(), "rec.JobID", rec.JobID())
 	delete_blob(tname)
 }
@@ -346,8 +370,17 @@ func renme_adls(rec *llapi.ChangelogRecord) error {
 			return errors.New("Unable to create directory client")
 		}
 		_, err = client.Rename(ctx, tname, nil)
+		if isNotFound(err) {
+			// The source was never created in storage, e.g. a temporary directory that was
+			// renamed before its mkdir was processed. Make sure the target exists instead.
+			slog.Debug("Rename source not in storage, creating target", "source", sname, "target", tname)
+			create_dir(tname)
+			update_dirLookup(rec)
+			update_symlinkLookup(rec)
+			return nil
+		}
 		if err != nil {
-			return errors.New("Unable to rename directory")
+			return fmt.Errorf("unable to rename directory: %w", err)
 		}
 
 	} else {
@@ -357,7 +390,7 @@ func renme_adls(rec *llapi.ChangelogRecord) error {
 		}
 		_, err = client.Rename(ctx, tname, nil)
 		if err != nil {
-			return errors.New("Unable to rename file")
+			return fmt.Errorf("unable to rename file: %w", err)
 		}
 	}
 
@@ -678,7 +711,7 @@ func pretty_print_changelog_record(rec *llapi.ChangelogRecord) {
 	fmt.Println("  TargetFid=" + rec.TargetFid().String())
 	fmt.Println("  Time=" + rec.Time().String())
 	fmt.Println("  Type=" + rec.Type())
-	fmt.Println("  TypeCode=" + string(rec.TypeCode()))
+	fmt.Printf("  TypeCode=%d\n", rec.TypeCode())
 }
 
 func process_changelog(mdtname string, userid string) {
@@ -752,7 +785,9 @@ func process_changelog(mdtname string, userid string) {
 
 		if lastidx%1000 == 0 {
 			fmt.Printf("Clearing changelog up to index %d\n", lastidx)
-			llapi.ChangelogClear(mdtname, userid, lastidx)
+			if err := llapi.ChangelogClear(mdtname, userid, lastidx); err != nil {
+				slog.Warn("Failed to clear changelog", "lastidx", lastidx, "error", err)
+			}
 		}
 	}
 
