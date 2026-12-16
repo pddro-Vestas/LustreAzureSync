@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -78,7 +79,52 @@ func TestRetryDoesNotRepeatDirectoryNotEmpty(t *testing.T) {
 	}
 }
 
+func resetPendingDirs() {
+	pendingDirsMu.Lock()
+	defer pendingDirsMu.Unlock()
+	pendingDirs = make(map[string]pendingDir)
+	pendingDirsFull = false
+}
+
+func TestPendingDirsAreBounded(t *testing.T) {
+	resetPendingDirs()
+	for i := 0; i < pendingDirMaxEntries+50; i++ {
+		defer_dir_delete("d/" + strconv.Itoa(i))
+	}
+	if len(pendingDirs) != pendingDirMaxEntries {
+		t.Fatalf("expected %d entries, got %d", pendingDirMaxEntries, len(pendingDirs))
+	}
+	finish_pending_dir("d/0")
+	if pendingDirsFull {
+		t.Fatal("expected room for new entries after one finished")
+	}
+	resetPendingDirs()
+}
+
+func TestPendingDirBatchesRotate(t *testing.T) {
+	resetPendingDirs()
+	for i := 0; i < 2*pendingDirBatchSize+10; i++ {
+		defer_dir_delete("d/" + strconv.Itoa(i))
+	}
+	first := next_pending_dirs()
+	second := next_pending_dirs()
+	if len(first) != pendingDirBatchSize || len(second) != pendingDirBatchSize {
+		t.Fatalf("expected batches of %d, got %d and %d", pendingDirBatchSize, len(first), len(second))
+	}
+	seen := map[string]bool{}
+	for _, p := range first {
+		seen[p] = true
+	}
+	for _, p := range second {
+		if seen[p] {
+			t.Fatalf("%s was retried before untried entries", p)
+		}
+	}
+	resetPendingDirs()
+}
+
 func TestPendingDirDeleteIsDroppedWhenDirectoryIsRecreated(t *testing.T) {
+	resetPendingDirs()
 	mountRoot = t.TempDir()
 	if err := os.Mkdir(mountRoot+"/again", 0o755); err != nil {
 		t.Fatal(err)

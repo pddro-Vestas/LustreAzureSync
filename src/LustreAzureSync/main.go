@@ -184,72 +184,116 @@ func delete_blob(path string) {
 	}
 }
 
+type pendingDir struct {
+	since   time.Time
+	lastTry time.Time
+}
+
 var (
-	pendingDirsMu sync.Mutex
-	pendingDirs   = make(map[string]time.Time)
+	pendingDirsMu   sync.Mutex
+	pendingDirs     = make(map[string]pendingDir)
+	pendingDirsFull bool
 )
 
 const (
 	pendingDirRetryInterval = time.Minute
 	pendingDirMaxAge        = 24 * time.Hour
+	// Bounds memory and storage/MDT load when a huge tree is deleted. Directories beyond
+	// the limit are not retried and may remain as empty directories in storage.
+	pendingDirMaxEntries = 100000
+	pendingDirBatchSize  = 500
 )
 
 func defer_dir_delete(path string) {
 	pendingDirsMu.Lock()
 	defer pendingDirsMu.Unlock()
-	if _, ok := pendingDirs[path]; !ok {
-		pendingDirs[path] = time.Now()
+	if _, ok := pendingDirs[path]; ok {
+		return
+	}
+	if len(pendingDirs) >= pendingDirMaxEntries {
+		if !pendingDirsFull {
+			pendingDirsFull = true
+			slog.Warn("Too many directory deletes waiting for storage, not retrying further ones", "limit", pendingDirMaxEntries)
+		}
+		return
+	}
+	pendingDirs[path] = pendingDir{since: time.Now()}
+}
+
+func finish_pending_dir(path string) {
+	pendingDirsMu.Lock()
+	defer pendingDirsMu.Unlock()
+	delete(pendingDirs, path)
+	if len(pendingDirs) == 0 {
+		// a Go map never gives back the buckets of deleted entries, so start afresh
+		pendingDirs = make(map[string]pendingDir)
+	}
+	if len(pendingDirs) < pendingDirMaxEntries {
+		pendingDirsFull = false
 	}
 }
 
-// retry_pending_dirs retries the directory deletes that failed because blobs were still below
-// them. Children are tried before their parents.
-func retry_pending_dirs() {
+// next_pending_dirs returns up to pendingDirBatchSize directories that were tried least
+// recently, deepest first, so children are tried before their parents.
+func next_pending_dirs() []string {
 	pendingDirsMu.Lock()
+	defer pendingDirsMu.Unlock()
 	paths := make([]string, 0, len(pendingDirs))
 	for p := range pendingDirs {
 		paths = append(paths, p)
 	}
-	pendingDirsMu.Unlock()
-	sort.Slice(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
-
+	sort.Slice(paths, func(i, j int) bool {
+		a, b := pendingDirs[paths[i]], pendingDirs[paths[j]]
+		if !a.lastTry.Equal(b.lastTry) {
+			return a.lastTry.Before(b.lastTry)
+		}
+		return len(paths[i]) > len(paths[j])
+	})
+	if len(paths) > pendingDirBatchSize {
+		paths = paths[:pendingDirBatchSize]
+	}
+	now := time.Now()
 	for _, p := range paths {
+		e := pendingDirs[p]
+		e.lastTry = now
+		pendingDirs[p] = e
+	}
+	return paths
+}
+
+// retry_pending_dirs retries directory deletes that failed because blobs were still below them.
+func retry_pending_dirs() {
+	for _, p := range next_pending_dirs() {
 		pendingDirsMu.Lock()
-		since := pendingDirs[p]
+		since := pendingDirs[p].since
 		pendingDirsMu.Unlock()
-		drop := false
 
 		if _, err := os.Lstat(mountRoot + "/" + p); err == nil {
 			// created again on Lustre, so it must stay
-			drop = true
-		} else {
-			_, err := client.DeleteBlob(ctx, containerName, p, nil)
-			switch {
-			case err == nil:
-				slog.Info("Deleted directory that was not empty earlier", "path", p)
-				drop = true
-			case isNotFound(err):
-				drop = true
-			case time.Since(since) > pendingDirMaxAge:
-				slog.Warn("Giving up deleting directory", "path", p, "error", err)
-				drop = true
-			}
+			finish_pending_dir(p)
+			continue
 		}
-
-		if drop {
-			pendingDirsMu.Lock()
-			delete(pendingDirs, p)
-			pendingDirsMu.Unlock()
+		_, err := client.DeleteBlob(ctx, containerName, p, nil)
+		switch {
+		case err == nil:
+			slog.Info("Deleted directory that was not empty earlier", "path", p)
+			finish_pending_dir(p)
+		case isNotFound(err):
+			finish_pending_dir(p)
+		case time.Since(since) > pendingDirMaxAge:
+			slog.Warn("Giving up deleting directory", "path", p, "error", err)
+			finish_pending_dir(p)
 		}
 	}
 }
 
 func pending_dir_loop() {
-	for range time.Tick(pendingDirRetryInterval) {
+	ticker := time.NewTicker(pendingDirRetryInterval)
+	defer ticker.Stop()
+	for range ticker.C {
 		retry_pending_dirs()
 	}
 }
-
 func create_symlink(name string) {
 	meta, err := get_meta(name)
 	if err != nil {
