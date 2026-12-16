@@ -1,0 +1,113 @@
+# Manual end-to-end test
+
+[`lustre_blob_sync_test.sh`](lustre_blob_sync_test.sh) checks, on a live system, that LustreAzureSync keeps the Azure blob container in step with a Lustre file system. It creates files, directories and symlinks with awkward names, archives them with HSM, then renames, moves and deletes them on Lustre, and reports whether the container followed each change.
+
+It is a manual test: run it yourself on a host that has the Lustre mount, with LustreAzureSync and the HSM copytool running.
+
+## Prerequisites
+
+- A Lustre client host with the file system mounted (the same mount root that LustreAzureSync uses, `-mountroot`).
+- `LustreAzureSync` running against the target storage account and container, for example:
+
+  ```bash
+  ./LustreAzureSync -account <account> -container <container> -mdt <mdt> -userid <cl-user> \
+      -mountroot /lustre [-hns] [-autoremove]
+  ```
+
+- The HSM copytool running for that container. File blobs are written by the copytool, not by LustreAzureSync, so without it the test cannot archive files.
+- `azcopy` and `lfs` in `PATH`. The script runs `azcopy login --identity` by default (use `-L` if you have already logged in another way). The identity needs read access to the container, plus delete access if you use `-C`.
+- Write access to the mount root.
+
+Run the test against a non-production container if you can. It creates a few hundred small files and one 8 MiB file under a unique folder (`lasync_test_<timestamp>_<pid>`) and, with `-C`, removes only that folder's blobs.
+
+## Running it
+
+```bash
+cd test/manual
+./lustre_blob_sync_test.sh -a <storage_account> -c <container> -m /lustre
+```
+
+Pass the same options that LustreAzureSync was started with, so the expected results match:
+
+| Option | Meaning |
+|---|---|
+| `-a`, `-c` | storage account and container (required) |
+| `-m DIR` | Lustre mount root (default `/lustre`) |
+| `-d DIR` | create the test folder under this directory instead of the mount root |
+| `-A` | LustreAzureSync runs with `-autoremove`, so deleted files must disappear from the container |
+| `-R` | also test risky names: `?`, `*`, backslash, trailing dot, `<>\|` |
+| `-w SECONDS` | how long to wait for each step (default 180) |
+| `-r N` | repetitions of the temporary-directory rename pattern (default 20) |
+| `-i ID` | HSM archive id (default 1) |
+| `-k` | keep the test folder on Lustre |
+| `-C` | delete the test blobs from the container at the end |
+| `-L` | skip `azcopy login --identity` |
+
+A typical run on an account with autoremove enabled and cleanup afterwards:
+
+```bash
+./lustre_blob_sync_test.sh -a myaccount -c lustre -m /lustre -A -R -C
+```
+
+Results are written to `lasync_test_results_<timestamp>/` in the current directory. The script exits with status 0 only if every check passed and every Lustre command succeeded.
+
+## What it does
+
+**Phase 1 - create.** Under the test folder it creates:
+
+- 14 files with awkward names: spaces, repeated spaces, Unicode (accents, CJK, Cyrillic, emoji), a leading dash, a leading dot, `# % & + = @ ! $ ~ ( ) [ ] { } ' , ;`, names that look percent-encoded (`%41`, `%2F`), embedded double quotes, a `::TMPNAME:D:...%...` name like the one in the production log, and a 200-character name. It also creates an empty file and an 8 MiB file.
+- 6 directories with awkward names, each holding one file.
+- A small nested tree, an empty directory, and 3 symlinks (relative, with a space in the name, and dangling).
+
+It archives all files with `lfs hsm_archive` and waits until HSM reports them archived and not dirty. Then it checks that every directory, file (with the correct size) and symlink exists as a blob.
+
+**Phase 2 - rename and move.**
+
+- rename a file in the same directory, and move a file to another directory
+- rename a directory, move a directory with content into another directory, and move a nested directory
+- rename a symlink
+- rename a file over an existing file
+- rename a file that was released with `lfs hsm_release`, then read it back. The read triggers an HSM restore, which proves the blob was moved to the name the copytool looks up
+- the temporary-directory pattern used by the application that produced the `.::TMPNAME:D:...` entries: make a temporary directory, make the final directory, rename the temporary one over it, and then write a file. It is repeated `-r` times
+
+It then checks that the old names are gone, the new names exist with the same sizes, and that no `via_tmp/.::TMPNAME` blob is left behind.
+
+**Phase 3 - delete.**
+
+- Removing a symlink and an empty directory must remove their blobs.
+- With `-A`, removing a regular file and a populated directory (`rm -r`) must remove their blobs.
+- Without `-A`, a deleted regular file's blob is expected to remain, and the populated-directory case is skipped, because removing the directory blob while file blobs are still below it may fail in a hierarchical-namespace account.
+
+## Reading the results
+
+Each check prints `PASS` or `FAIL`. After each phase the script polls the container until all checks pass or the wait expires, so a `FAIL` means the container still did not match after that time.
+
+Files in the results folder:
+
+- `test.log` - everything printed, plus command output and azcopy errors
+- `listing_*.tsv` - the blob listing at the end of each phase (`name<TAB>size`, relative to the test folder)
+- `blob_listing_final.tsv` and `lustre_tree_final.txt` - final state of the container and of Lustre
+
+Also watch the LustreAzureSync log while the test runs:
+
+- `Failed to ...` warnings for the test folder indicate a real problem.
+- With the current code, the temporary-directory pattern should log only `mkdir` lines, with no warnings.
+
+Common causes of failure:
+
+| Symptom | Likely cause |
+|---|---|
+| files "not archived after Ns" | the HSM copytool is not running, or `-i` does not match your archive id |
+| directories exist but files are missing | file blobs come from the copytool; check its log |
+| renamed items missing at the new name | LustreAzureSync is not running, is behind on the changelog, or logged a warning for that rename |
+| only the `-R` names fail | the name is not representable as a blob name; check whether LustreAzureSync logged an error and decide whether you need to support it |
+| names appear percent-encoded in `listing_*.tsv` | `azcopy ls` escapes them; the comparison then reports a mismatch even though the blob is right |
+| a deleted file's blob remains | expected unless LustreAzureSync runs with `-autoremove` (use `-A` in the test only if it does) |
+
+## Cleaning up
+
+Without `-k` the Lustre test folder is deleted at the end. Without `-C` the test blobs stay in the container. Remove them with the command the script prints, for example:
+
+```bash
+azcopy rm 'https://<account>.blob.core.windows.net/<container>/lasync_test_<timestamp>_<pid>' --recursive
+```

@@ -1,0 +1,471 @@
+#!/bin/bash
+#
+# Manual end-to-end test for LustreAzureSync.
+#
+# Creates files, directories and symlinks with awkward names on a Lustre mount, archives
+# them with HSM, then renames, moves and deletes them while LustreAzureSync is running, and
+# checks that the Azure blob container follows every change.
+#
+# See README.md in this directory for prerequisites and how to read the results.
+
+set -u
+
+MOUNT_ROOT=/lustre
+BASE_DIR=""
+ACCOUNT=""
+CONTAINER=""
+SUFFIX="blob.core.windows.net"
+ARCHIVE_ID=1
+WAIT=180
+POLL=5
+AUTOREMOVE=0
+KEEP=0
+RISKY=0
+CLEAN_BLOBS=0
+DO_LOGIN=1
+TMP_REPEATS=20
+
+usage() {
+    cat <<EOF
+Usage: $0 -a <storage_account> -c <container> [options]
+
+Required:
+  -a ACCOUNT    storage account name
+  -c CONTAINER  blob container that LustreAzureSync is syncing to
+
+Options:
+  -m DIR        Lustre mount root that LustreAzureSync uses (-mountroot)   [default: $MOUNT_ROOT]
+  -d DIR        directory under the mount root to create the test folder in [default: the mount root]
+  -s SUFFIX     storage endpoint suffix                                     [default: $SUFFIX]
+  -i ID         HSM archive id                                              [default: $ARCHIVE_ID]
+  -w SECONDS    how long to wait for each sync step                         [default: $WAIT]
+  -A            LustreAzureSync runs with -autoremove (expect file blobs to be deleted)
+  -R            also test risky names (?, *, backslash, trailing dot, <>|)
+  -r N          number of temporary-directory renames to repeat             [default: $TMP_REPEATS]
+  -k            keep the test directory on Lustre when finished
+  -C            delete the test blobs from the container when finished
+  -L            skip 'azcopy login --identity' (already logged in)
+  -h            this help
+EOF
+}
+
+while getopts "a:c:m:d:s:i:w:r:ARkCLh" opt; do
+    case $opt in
+        a) ACCOUNT=$OPTARG ;;
+        c) CONTAINER=$OPTARG ;;
+        m) MOUNT_ROOT=${OPTARG%/} ;;
+        d) BASE_DIR=${OPTARG%/} ;;
+        s) SUFFIX=$OPTARG ;;
+        i) ARCHIVE_ID=$OPTARG ;;
+        w) WAIT=$OPTARG ;;
+        r) TMP_REPEATS=$OPTARG ;;
+        A) AUTOREMOVE=1 ;;
+        R) RISKY=1 ;;
+        k) KEEP=1 ;;
+        C) CLEAN_BLOBS=1 ;;
+        L) DO_LOGIN=0 ;;
+        h) usage; exit 0 ;;
+        *) usage; exit 2 ;;
+    esac
+done
+
+if [ -z "$ACCOUNT" ] || [ -z "$CONTAINER" ]; then
+    usage
+    exit 2
+fi
+for cmd in lfs azcopy stat sha256sum find xargs timeout; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: '$cmd' not found in PATH"; exit 2; }
+done
+
+STAMP=$(date +%Y%m%d_%H%M%S)
+TEST_NAME="lasync_test_${STAMP}_$$"
+TEST_DIR="${BASE_DIR:-$MOUNT_ROOT}/$TEST_NAME"
+case "$TEST_DIR" in
+    "$MOUNT_ROOT"/*) ;;
+    *) echo "ERROR: $TEST_DIR is not under the mount root $MOUNT_ROOT"; exit 2 ;;
+esac
+REL=${TEST_DIR#"$MOUNT_ROOT"/}
+CONTAINER_URL="https://${ACCOUNT}.${SUFFIX}/${CONTAINER}"
+
+RESULTS_DIR="$PWD/lasync_test_results_${STAMP}"
+mkdir -p "$RESULTS_DIR" || exit 2
+LOG="$RESULTS_DIR/test.log"
+LIST="$RESULTS_DIR/blob_listing.tsv"
+
+PASS=0
+FAIL=0
+OPS_FAILED=0
+
+if [ -t 1 ]; then
+    GREEN=$'\e[32m'; RED=$'\e[31m'; YELLOW=$'\e[33m'; OFF=$'\e[0m'
+else
+    GREEN=""; RED=""; YELLOW=""; OFF=""
+fi
+
+say() { echo "$@" | tee -a "$LOG"; }
+pass() { PASS=$((PASS + 1)); say "  ${GREEN}PASS${OFF} $*"; }
+fail() { FAIL=$((FAIL + 1)); say "  ${RED}FAIL${OFF} $*"; }
+note() { say "  ${YELLOW}NOTE${OFF} $*"; }
+
+# Run a command on Lustre and log it; a failing command is counted but does not stop the test.
+op() {
+    say "  \$ $*"
+    "$@" >>"$LOG" 2>&1 || { OPS_FAILED=$((OPS_FAILED + 1)); say "  ${RED}!! command failed:${OFF} $*"; }
+}
+
+# ---------------------------------------------------------------------------
+# Blob listing and checks
+# ---------------------------------------------------------------------------
+
+# Writes "<name relative to the test folder><TAB><size>" for every blob under the test folder.
+list_blobs() {
+    azcopy ls "$CONTAINER_URL/$REL" --machine-readable 2>>"$LOG" \
+        | sed -n 's#^INFO: \(.*\);  Content Length: \([0-9]*\)$#\1\t\2#p' \
+        | awk -F'\t' -v p="$REL/" '{ n = $1; if (index(n, p) == 1) n = substr(n, length(p) + 1); print n "\t" $2 }' \
+        > "$LIST"
+}
+
+declare -A SIZE
+declare -A PFX
+load_listing() {
+    SIZE=()
+    PFX=()
+    local name size p key
+    while IFS=$'\t' read -r name size; do
+        [ -z "$name" ] && continue
+        key="k:$name"
+        SIZE[$key]=$size
+        p=$name
+        while [[ $p == */* ]]; do
+            p=${p%/*}
+            key="k:$p"
+            PFX[$key]=1
+        done
+    done < "$LIST"
+}
+
+# eval_check <kind> <path> [size]
+#   file    blob exists (with the given size, if provided)
+#   dir     a directory blob exists, or blobs exist below the path
+#   absent  no blob and nothing below the path
+#   nomatch no blob name contains the text
+eval_check() {
+    local kind=$1 path=$2 size=${3:-} key="k:$2" k
+    case $kind in
+        file)
+            [[ -n ${SIZE[$key]+x} ]] || return 1
+            [ -z "$size" ] || [ "${SIZE[$key]}" = "$size" ]
+            ;;
+        dir)
+            [[ -n ${SIZE[$key]+x} || -n ${PFX[$key]+x} ]]
+            ;;
+        absent)
+            [[ -z ${SIZE[$key]+x} && -z ${PFX[$key]+x} ]]
+            ;;
+        nomatch)
+            for k in "${!SIZE[@]}"; do
+                [[ $k == *"$path"* ]] && return 1
+            done
+            return 0
+            ;;
+    esac
+}
+
+CHECK_KIND=()
+CHECK_PATH=()
+CHECK_SIZE=()
+add_check() { CHECK_KIND+=("$1"); CHECK_PATH+=("$2"); CHECK_SIZE+=("${3:-}"); }
+# The expected size is taken from the file on Lustre, which a rename does not change.
+add_file() { add_check file "$1" "$(stat -c %s "$TEST_DIR/$1")"; }
+add_dir() { add_check dir "$1"; }
+add_absent() { add_check absent "$1"; }
+add_nomatch() { add_check nomatch "$1"; }
+
+run_checks() {
+    local title=$1 deadline i pending kind path size what key
+    deadline=$(( $(date +%s) + WAIT ))
+    say ""
+    say "== $title (waiting up to ${WAIT}s for the blob container to catch up)"
+    while :; do
+        list_blobs
+        load_listing
+        pending=0
+        for i in "${!CHECK_KIND[@]}"; do
+            eval_check "${CHECK_KIND[$i]}" "${CHECK_PATH[$i]}" "${CHECK_SIZE[$i]}" || pending=$((pending + 1))
+        done
+        [ "$pending" -eq 0 ] && break
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep "$POLL"
+    done
+    for i in "${!CHECK_KIND[@]}"; do
+        kind=${CHECK_KIND[$i]}; path=${CHECK_PATH[$i]}; size=${CHECK_SIZE[$i]}
+        case $kind in
+            file) what="blob exists: $path${size:+ (size $size)}" ;;
+            dir) what="directory exists: $path" ;;
+            absent) what="removed: $path" ;;
+            nomatch) what="no blob name contains: $path" ;;
+        esac
+        if eval_check "$kind" "$path" "$size"; then
+            pass "$what"
+        else
+            key="k:$path"
+            if [ "$kind" = file ] && [[ -n ${SIZE[$key]+x} ]]; then
+                what="$what - found with size ${SIZE[$key]}"
+            fi
+            fail "$what"
+        fi
+    done
+    cp "$LIST" "$RESULTS_DIR/listing_$(echo "$title" | tr -c 'A-Za-z0-9' '_').tsv" 2>/dev/null
+    CHECK_KIND=(); CHECK_PATH=(); CHECK_SIZE=()
+}
+
+# ---------------------------------------------------------------------------
+# HSM helpers
+# ---------------------------------------------------------------------------
+
+archive_files() {
+    [ "$#" -gt 0 ] || return 0
+    printf '%s\0' "$@" | xargs -0 -r -n 100 lfs hsm_archive --archive "$ARCHIVE_ID" >>"$LOG" 2>&1 \
+        || { OPS_FAILED=$((OPS_FAILED + 1)); say "  ${RED}!! lfs hsm_archive failed${OFF}"; }
+}
+
+hsm_is_archived() {
+    local st
+    st=$(lfs hsm_state "$1" 2>/dev/null)
+    [[ $st == *archived* && $st != *dirty* ]]
+}
+
+wait_archived() {
+    local deadline pending f
+    deadline=$(( $(date +%s) + WAIT ))
+    while :; do
+        pending=0
+        for f in "$@"; do
+            hsm_is_archived "$f" || pending=$((pending + 1))
+        done
+        [ "$pending" -eq 0 ] && { say "  all $# files are archived"; return 0; }
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            fail "$pending of $# files not archived after ${WAIT}s (is the HSM copytool running?)"
+            return 1
+        fi
+        sleep "$POLL"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Test data
+# ---------------------------------------------------------------------------
+
+FILE_NAMES=(
+    "plain.txt"
+    "with space.txt"
+    "multiple   spaces  .txt"
+    "unicode_é_ñ_ü_日本語_Привет_😀.txt"
+    "🔥🔥🔥"
+    "UPPER_and_lower.TXT"
+    "dots.in.name.tar.gz"
+    ".hiddenfile"
+    "-leading-dash.txt"
+    "symbols_#_%_&_+_=_@_!_\$_~_(_)_[_]_{_}_'_,_;.txt"
+    "percent_%41_%2F_%25.txt"
+    "quote_\"double\".txt"
+    "::TMPNAME:D:2:2812952%13911836969011847971:colon_name"
+    "$(printf 'L%.0s' $(seq 1 200)).txt"
+)
+DIR_NAMES=(
+    "dir with spaces"
+    "dir_é_日本語_😀"
+    "dir#%&+=@"
+    ".hiddendir"
+    "dir.with.dots"
+    "-dashdir"
+)
+if [ "$RISKY" -eq 1 ]; then
+    FILE_NAMES+=(
+        "question?mark.txt"
+        "star*.txt"
+        'back\slash.txt'
+        "trailing_dot."
+        "pipe|and<angle>.txt"
+    )
+    DIR_NAMES+=("dir?question" 'dir\backslash')
+fi
+
+make_file() { # make_file <path> <size>
+    if [ "$2" -eq 0 ]; then : > "$1"; else head -c "$2" /dev/urandom > "$1"; fi
+}
+
+say "LustreAzureSync manual test"
+say "  test directory : $TEST_DIR"
+say "  blob prefix    : $CONTAINER_URL/$REL"
+say "  results        : $RESULTS_DIR"
+say "  autoremove     : $AUTOREMOVE   risky names: $RISKY"
+
+if ! pgrep -f LustreAzureSync >/dev/null 2>&1; then
+    note "no LustreAzureSync process found on this host - checks will fail unless it runs elsewhere"
+fi
+if [ "$DO_LOGIN" -eq 1 ]; then
+    azcopy login --identity >>"$LOG" 2>&1 || note "azcopy login --identity failed (use -L if already logged in)"
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 1: create
+# ---------------------------------------------------------------------------
+say ""
+say "== Phase 1: create files, directories and symlinks on Lustre"
+op mkdir -p "$TEST_DIR/crazy_files" "$TEST_DIR/crazy_dirs" "$TEST_DIR/tree/a/b/c" "$TEST_DIR/links" "$TEST_DIR/empty_dir" "$TEST_DIR/overwrite"
+
+i=0
+for name in "${FILE_NAMES[@]}"; do
+    i=$((i + 1))
+    make_file "$TEST_DIR/crazy_files/$name" $((100 + i * 37)) || OPS_FAILED=$((OPS_FAILED + 1))
+done
+make_file "$TEST_DIR/crazy_files/empty.bin" 0
+make_file "$TEST_DIR/crazy_files/big.bin" $((8 * 1024 * 1024))
+for name in "${DIR_NAMES[@]}"; do
+    mkdir -p "$TEST_DIR/crazy_dirs/$name" && make_file "$TEST_DIR/crazy_dirs/$name/inner.txt" 321 || OPS_FAILED=$((OPS_FAILED + 1))
+done
+make_file "$TEST_DIR/tree/a/sibling.txt" 111
+make_file "$TEST_DIR/tree/a/b/c/deep.txt" 222
+ln -s "../crazy_files/plain.txt" "$TEST_DIR/links/symlink_to_file"
+ln -s "../crazy_files/with space.txt" "$TEST_DIR/links/link with space"
+ln -s "/nonexistent/target é" "$TEST_DIR/links/dangling_link"
+say "  created $(find "$TEST_DIR" -type f | wc -l) files, $(find "$TEST_DIR" -type d | wc -l) directories, $(find "$TEST_DIR" -type l | wc -l) symlinks"
+
+mapfile -d '' ALL_FILES < <(find "$TEST_DIR" -type f -print0)
+archive_files "${ALL_FILES[@]}"
+wait_archived "${ALL_FILES[@]}"
+
+for name in "${FILE_NAMES[@]}"; do add_file "crazy_files/$name"; done
+add_file "crazy_files/empty.bin"
+add_file "crazy_files/big.bin"
+for name in "${DIR_NAMES[@]}"; do add_dir "crazy_dirs/$name"; add_file "crazy_dirs/$name/inner.txt"; done
+add_dir "tree/a/b/c"; add_file "tree/a/sibling.txt"; add_file "tree/a/b/c/deep.txt"
+add_dir "empty_dir"
+add_check file "links/symlink_to_file"
+add_check file "links/link with space"
+add_check file "links/dangling_link"
+run_checks "Phase 1 results: created items are in the container"
+
+# ---------------------------------------------------------------------------
+# Phase 2: rename and move
+# ---------------------------------------------------------------------------
+say ""
+say "== Phase 2: rename and move on Lustre"
+
+# a file that is released before it is renamed, to prove HSM restore still finds it afterwards
+RELEASED_SRC="$TEST_DIR/crazy_files/-leading-dash.txt"
+RELEASED_SUM=$(sha256sum "$RELEASED_SRC" | cut -d' ' -f1)
+op lfs hsm_release "$RELEASED_SRC"
+
+op mv "$TEST_DIR/crazy_files/with space.txt" "$TEST_DIR/crazy_files/renamed with space (1).txt"
+op mv "$TEST_DIR/crazy_files/unicode_é_ñ_ü_日本語_Привет_😀.txt" "$TEST_DIR/tree/a/b/moved_unicode_é_😀.txt"
+op mv "$TEST_DIR/crazy_files/-leading-dash.txt" "$TEST_DIR/crazy_files/released_and_renamed.txt"
+op mv "$TEST_DIR/crazy_dirs/dir with spaces" "$TEST_DIR/crazy_dirs/dir renamed ü ñ"
+op mv "$TEST_DIR/crazy_dirs/dir_é_日本語_😀" "$TEST_DIR/tree/a/moved_dir_é_日本語"
+op mv "$TEST_DIR/tree/a/b/c" "$TEST_DIR/crazy_dirs/moved_c"
+op mv "$TEST_DIR/links/symlink_to_file" "$TEST_DIR/links/renamed_link"
+
+# rename over an existing file
+make_file "$TEST_DIR/overwrite/a.txt" 1001
+make_file "$TEST_DIR/overwrite/b.txt" 2002
+archive_files "$TEST_DIR/overwrite/a.txt" "$TEST_DIR/overwrite/b.txt"
+wait_archived "$TEST_DIR/overwrite/a.txt" "$TEST_DIR/overwrite/b.txt"
+op mv -f "$TEST_DIR/overwrite/a.txt" "$TEST_DIR/overwrite/b.txt"
+
+# applications that create a temporary directory, then rename it to its final name
+say "  temporary-directory pattern x $TMP_REPEATS: mkdir .::TMPNAME..., mkdir final, rename temporary over final"
+mkdir -p "$TEST_DIR/via_tmp"
+TMP_FILES=()
+for n in $(seq 1 "$TMP_REPEATS"); do
+    tmpdir="$TEST_DIR/via_tmp/.::TMPNAME:D:2:2812952%13911836969011847971:final_$n"
+    mkdir "$tmpdir" && mkdir "$TEST_DIR/via_tmp/final_$n" && mv -T "$tmpdir" "$TEST_DIR/via_tmp/final_$n" \
+        || OPS_FAILED=$((OPS_FAILED + 1))
+    make_file "$TEST_DIR/via_tmp/final_$n/data.bin" $((500 + n))
+    TMP_FILES+=("$TEST_DIR/via_tmp/final_$n/data.bin")
+done
+archive_files "${TMP_FILES[@]}"
+wait_archived "${TMP_FILES[@]}"
+
+# the released file must still be restorable from its new name
+say "  restoring the released file under its new name (reading it triggers the HSM restore)"
+RESTORED_SUM=$(timeout "$WAIT" sha256sum "$TEST_DIR/crazy_files/released_and_renamed.txt" 2>>"$LOG" | cut -d' ' -f1)
+if [ "$RESTORED_SUM" = "$RELEASED_SUM" ]; then
+    pass "released file restored after rename with identical content"
+else
+    fail "released file could not be restored after rename (expected $RELEASED_SUM, got '${RESTORED_SUM}')"
+fi
+
+add_absent "crazy_files/with space.txt"
+add_file "crazy_files/renamed with space (1).txt"
+add_absent "crazy_files/unicode_é_ñ_ü_日本語_Привет_😀.txt"
+add_file "tree/a/b/moved_unicode_é_😀.txt"
+add_absent "crazy_files/-leading-dash.txt"
+add_file "crazy_files/released_and_renamed.txt"
+add_absent "crazy_dirs/dir with spaces"
+add_dir "crazy_dirs/dir renamed ü ñ"
+add_file "crazy_dirs/dir renamed ü ñ/inner.txt"
+add_absent "crazy_dirs/dir_é_日本語_😀"
+add_dir "tree/a/moved_dir_é_日本語"
+add_file "tree/a/moved_dir_é_日本語/inner.txt"
+add_absent "tree/a/b/c"
+add_dir "crazy_dirs/moved_c"
+add_file "crazy_dirs/moved_c/deep.txt"
+add_absent "links/symlink_to_file"
+add_check file "links/renamed_link"
+add_absent "overwrite/a.txt"
+add_file "overwrite/b.txt"
+for n in $(seq 1 "$TMP_REPEATS"); do
+    add_dir "via_tmp/final_$n"
+    add_file "via_tmp/final_$n/data.bin"
+done
+add_nomatch "via_tmp/.::TMPNAME"
+run_checks "Phase 2 results: renamed and moved items followed in the container"
+
+# ---------------------------------------------------------------------------
+# Phase 3: delete
+# ---------------------------------------------------------------------------
+say ""
+say "== Phase 3: delete on Lustre"
+op rm "$TEST_DIR/links/renamed_link"
+op rmdir "$TEST_DIR/empty_dir"
+op rm "$TEST_DIR/crazy_files/plain.txt"
+add_absent "links/renamed_link"
+add_absent "empty_dir"
+if [ "$AUTOREMOVE" -eq 1 ]; then
+    op rm -r "$TEST_DIR/crazy_dirs/moved_c"
+    add_absent "crazy_files/plain.txt"
+    add_absent "crazy_dirs/moved_c"
+else
+    say "  without -autoremove the blob of a deleted regular file is expected to stay;"
+    say "  recursive removal of a populated directory is only tested with -A"
+    add_check file "crazy_files/plain.txt"
+fi
+run_checks "Phase 3 results: deletions followed in the container"
+
+# ---------------------------------------------------------------------------
+# Wrap up
+# ---------------------------------------------------------------------------
+say ""
+say "== Final state"
+find "$TEST_DIR" -mindepth 1 | sed "s#^$TEST_DIR/##" | sort > "$RESULTS_DIR/lustre_tree_final.txt"
+list_blobs
+cp "$LIST" "$RESULTS_DIR/blob_listing_final.tsv"
+say "  Lustre tree : $RESULTS_DIR/lustre_tree_final.txt"
+say "  Blob listing: $RESULTS_DIR/blob_listing_final.tsv"
+
+if [ "$KEEP" -eq 0 ]; then
+    say "  removing $TEST_DIR from Lustre (use -k to keep it)"
+    rm -rf "$TEST_DIR"
+fi
+if [ "$CLEAN_BLOBS" -eq 1 ]; then
+    say "  removing test blobs from the container"
+    sleep "$POLL"
+    azcopy rm "$CONTAINER_URL/$REL" --recursive >>"$LOG" 2>&1 || note "azcopy rm failed, see $LOG"
+else
+    note "test blobs remain under $CONTAINER_URL/$REL (rerun with -C or: azcopy rm '$CONTAINER_URL/$REL' --recursive)"
+fi
+
+say ""
+say "Summary: ${GREEN}$PASS passed${OFF}, ${RED}$FAIL failed${OFF}, $OPS_FAILED Lustre command(s) failed"
+[ "$FAIL" -eq 0 ] && [ "$OPS_FAILED" -eq 0 ]
