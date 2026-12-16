@@ -121,7 +121,7 @@ done
 
 read_unit
 
-for cmd in lfs stat sha256sum find xargs timeout; do
+for cmd in lfs curl stat sha256sum find xargs timeout; do
     command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' not found in PATH"
 done
 [ -x "$AZCOPY" ] || die "azcopy not found at $AZCOPY (set the AZCOPY environment variable to its location)"
@@ -196,6 +196,37 @@ list_blobs() {
 
 declare -A SIZE
 declare -A PFX
+TOKEN=""
+TOKEN_WARNED=0
+
+# Managed identity token for the storage account. azcopy ls does not list directories that
+# have no blobs below them, so empty directories are checked with a HEAD request instead.
+get_token() {
+    TOKEN=$(curl -s --max-time 10 -H Metadata:true \
+        "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F" 2>/dev/null \
+        | sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p')
+}
+
+urlencode_path() {
+    local LC_ALL=C s=$1 out="" c hex i
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        case $c in
+            [a-zA-Z0-9._~/-]) out+=$c ;;
+            *) printf -v hex '%%%02X' "'$c"; out+=$hex ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# HTTP status of a HEAD request on a blob or directory; empty if no token is available.
+blob_status() {
+    [ -n "$TOKEN" ] || return 0
+    curl -s --max-time 20 -o /dev/null -w '%{http_code}' -I \
+        -H "Authorization: Bearer $TOKEN" -H "x-ms-version: 2021-08-06" \
+        "$CONTAINER_URL/$(urlencode_path "$REL/$1")"
+}
+
 load_listing() {
     SIZE=()
     PFX=()
@@ -215,7 +246,7 @@ load_listing() {
 
 # eval_check <kind> <path> [size]
 #   file    blob exists (with the given size, if provided)
-#   dir     a directory blob exists, or blobs exist below the path
+#   dir     a directory exists: a directory blob, or blobs below the path
 #   absent  no blob and nothing below the path
 #   nomatch no blob name contains the text
 eval_check() {
@@ -226,10 +257,12 @@ eval_check() {
             [ -z "$size" ] || [ "${SIZE[$key]}" = "$size" ]
             ;;
         dir)
-            [[ -n ${SIZE[$key]+x} || -n ${PFX[$key]+x} ]]
+            [[ -n ${SIZE[$key]+x} || -n ${PFX[$key]+x} ]] && return 0
+            [ "$(blob_status "$path")" = 200 ]
             ;;
         absent)
-            [[ -z ${SIZE[$key]+x} && -z ${PFX[$key]+x} ]]
+            [[ -z ${SIZE[$key]+x} && -z ${PFX[$key]+x} ]] || return 1
+            [ "$(blob_status "$path")" != 200 ]
             ;;
         nomatch)
             for k in "${!SIZE[@]}"; do
@@ -255,6 +288,11 @@ run_checks() {
     deadline=$(( $(date +%s) + WAIT ))
     say ""
     say "== $title (waiting up to ${WAIT}s for the blob container to catch up)"
+    get_token
+    if [ -z "$TOKEN" ] && [ "$TOKEN_WARNED" -eq 0 ]; then
+        TOKEN_WARNED=1
+        note "no managed identity token: empty directories cannot be verified and may show as failures"
+    fi
     while :; do
         list_blobs
         load_listing
