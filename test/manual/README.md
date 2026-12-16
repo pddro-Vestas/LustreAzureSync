@@ -72,7 +72,7 @@ It then checks that the old names are gone, the new names exist with the same si
 
 - Removing a symlink and an empty directory must remove their blobs.
 - If the unit uses `-autoremove`, removing a regular file and a populated directory (`rm -r`) must remove their blobs.
-- Without `-autoremove`, a deleted regular file's blob is expected to remain, and the populated-directory case is skipped. Robinhood's `lhsm_remove` policy deletes those file blobs later (5 minutes after the delete plus its 5-minute trigger interval), and until then the storage account refuses to delete the directory (`409 DirectoryIsNotEmpty`). LustreAzureSync retries such directory deletes every minute for up to 24 hours, so the empty directory disappears shortly after Robinhood has removed its files.
+- Without `-autoremove`, a deleted regular file's blob is expected to remain. In a flat-namespace account (no `-hns` in the unit) a populated directory is removed with `rm -r` and only its marker blob must disappear, with its file blobs staying. With `-hns` that populated-directory case is skipped. Robinhood's `lhsm_remove` policy deletes those file blobs later (5 minutes after the delete plus its 5-minute trigger interval), and until then the storage account refuses to delete the directory (`409 DirectoryIsNotEmpty`). LustreAzureSync retries such directory deletes every minute for up to 24 hours, so the empty directory disappears shortly after Robinhood has removed its files.
 
 ## Reading the results
 

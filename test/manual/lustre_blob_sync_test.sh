@@ -248,6 +248,7 @@ load_listing() {
 #   file    blob exists (with the given size, if provided)
 #   dir     a directory exists: a directory blob, or blobs below the path
 #   absent  no blob and nothing below the path
+#   gone    no blob with exactly this name (blobs below it are ignored)
 #   nomatch no blob name contains the text
 eval_check() {
     local kind=$1 path=$2 size=${3:-} key="k:$2" k
@@ -262,6 +263,10 @@ eval_check() {
             ;;
         absent)
             [[ -z ${SIZE[$key]+x} && -z ${PFX[$key]+x} ]] || return 1
+            [ "$(blob_status "$path")" != 200 ]
+            ;;
+        gone)
+            [[ -z ${SIZE[$key]+x} ]] || return 1
             [ "$(blob_status "$path")" != 200 ]
             ;;
         nomatch)
@@ -310,6 +315,7 @@ run_checks() {
             file) what="blob exists: $path${size:+ (size $size)}" ;;
             dir) what="directory exists: $path" ;;
             absent) what="removed: $path" ;;
+            gone) what="blob removed: $path" ;;
             nomatch) what="no blob name contains: $path" ;;
         esac
         if eval_check "$kind" "$path" "$size"; then
@@ -561,9 +567,17 @@ if [ "$AUTOREMOVE" -eq 1 ]; then
     op rm -r "$TEST_DIR/crazy_dirs/moved_c"
     add_absent "crazy_files/plain.txt"
     add_absent "crazy_dirs/moved_c"
+elif [ "$HNS" -eq 0 ]; then
+    # a flat namespace has no non-empty directory rule, so the directory marker goes at once
+    say "  without -autoremove the blobs of deleted regular files are expected to stay;"
+    say "  flat namespace: removing a populated directory deletes only its marker blob"
+    op rm -r "$TEST_DIR/crazy_dirs/moved_c"
+    add_check file "crazy_files/plain.txt"
+    add_check gone "crazy_dirs/moved_c"
+    add_check file "crazy_dirs/moved_c/deep.txt"
 else
     say "  without -autoremove the blob of a deleted regular file is expected to stay;"
-    say "  recursive removal of a populated directory is only tested when the unit uses -autoremove"
+    say "  recursive removal of a populated directory is only tested when the unit uses -autoremove or has no -hns"
     add_check file "crazy_files/plain.txt"
 fi
 run_checks "Phase 3 results: deletions followed in the container"
