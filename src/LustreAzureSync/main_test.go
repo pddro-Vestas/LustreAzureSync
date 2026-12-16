@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -62,6 +63,35 @@ func TestBlobURLKeepsSpecialCharactersInThePath(t *testing.T) {
 	}
 	if want := "/lustre/" + name; u.Path != want {
 		t.Fatalf("got path %q, want %q", u.Path, want)
+	}
+}
+
+func TestRetryDoesNotRepeatDirectoryNotEmpty(t *testing.T) {
+	maxRetries = 3
+	calls := 0
+	err := retry(func() error {
+		calls++
+		return &azcore.ResponseError{StatusCode: http.StatusConflict, ErrorCode: "DirectoryIsNotEmpty"}
+	})
+	if !isDirectoryNotEmpty(err) || calls != 1 {
+		t.Fatalf("expected 1 call and a DirectoryIsNotEmpty error, got %d calls, err=%v", calls, err)
+	}
+}
+
+func TestPendingDirDeleteIsDroppedWhenDirectoryIsRecreated(t *testing.T) {
+	mountRoot = t.TempDir()
+	if err := os.Mkdir(mountRoot+"/again", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer_dir_delete("again")
+	defer_dir_delete("again")
+	if len(pendingDirs) != 1 {
+		t.Fatalf("expected one pending entry, got %d", len(pendingDirs))
+	}
+	// the directory exists on Lustre again, so no storage call is made (client is nil here)
+	retry_pending_dirs()
+	if len(pendingDirs) != 0 {
+		t.Fatalf("expected the pending entry to be dropped, got %d", len(pendingDirs))
 	}
 }
 

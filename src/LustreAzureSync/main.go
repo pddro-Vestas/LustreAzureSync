@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -98,6 +99,11 @@ func isNotFound(err error) bool {
 	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
 }
 
+func isDirectoryNotEmpty(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr.ErrorCode == "DirectoryIsNotEmpty"
+}
+
 func get_meta(fname string) (_ map[string]*string, err error) {
 	meta := make(map[string]*string)
 	fileName := path.Join(mountRoot, fname)
@@ -146,7 +152,7 @@ func retry(fn func() error) error {
 		if err == nil {
 			return nil
 		}
-		if i == maxRetries-1 || isNotFound(err) {
+		if i == maxRetries-1 || isNotFound(err) || isDirectoryNotEmpty(err) {
 			return err
 		}
 		backoff := time.Duration(i+1) * time.Second
@@ -166,10 +172,81 @@ func delete_blob(path string) {
 		if err != nil {
 			if isNotFound(err) {
 				slog.Debug("Object already absent from storage", "path", path)
+			} else if isDirectoryNotEmpty(err) {
+				// File blobs are removed later by Robinhood (lhsm_remove) unless -autoremove is used,
+				// so retry the directory once they are gone.
+				slog.Debug("Directory is not empty in storage, retrying later", "path", path)
+				defer_dir_delete(path)
 			} else {
 				slog.Warn("Failed to delete object", "path", path, "error", err)
 			}
 		}
+	}
+}
+
+var (
+	pendingDirsMu sync.Mutex
+	pendingDirs   = make(map[string]time.Time)
+)
+
+const (
+	pendingDirRetryInterval = time.Minute
+	pendingDirMaxAge        = 24 * time.Hour
+)
+
+func defer_dir_delete(path string) {
+	pendingDirsMu.Lock()
+	defer pendingDirsMu.Unlock()
+	if _, ok := pendingDirs[path]; !ok {
+		pendingDirs[path] = time.Now()
+	}
+}
+
+// retry_pending_dirs retries the directory deletes that failed because blobs were still below
+// them. Children are tried before their parents.
+func retry_pending_dirs() {
+	pendingDirsMu.Lock()
+	paths := make([]string, 0, len(pendingDirs))
+	for p := range pendingDirs {
+		paths = append(paths, p)
+	}
+	pendingDirsMu.Unlock()
+	sort.Slice(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
+
+	for _, p := range paths {
+		pendingDirsMu.Lock()
+		since := pendingDirs[p]
+		pendingDirsMu.Unlock()
+		drop := false
+
+		if _, err := os.Lstat(mountRoot + "/" + p); err == nil {
+			// created again on Lustre, so it must stay
+			drop = true
+		} else {
+			_, err := client.DeleteBlob(ctx, containerName, p, nil)
+			switch {
+			case err == nil:
+				slog.Info("Deleted directory that was not empty earlier", "path", p)
+				drop = true
+			case isNotFound(err):
+				drop = true
+			case time.Since(since) > pendingDirMaxAge:
+				slog.Warn("Giving up deleting directory", "path", p, "error", err)
+				drop = true
+			}
+		}
+
+		if drop {
+			pendingDirsMu.Lock()
+			delete(pendingDirs, p)
+			pendingDirsMu.Unlock()
+		}
+	}
+}
+
+func pending_dir_loop() {
+	for range time.Tick(pendingDirRetryInterval) {
+		retry_pending_dirs()
 	}
 }
 
@@ -918,5 +995,6 @@ func main() {
 	slog.Info("Finished walking filesystem", "duration", stopTime.Sub(startTime))
 
 	slog.Info("Ready - starting changelog processing")
+	go pending_dir_loop()
 	process_changelog(mdtname, userid)
 }
