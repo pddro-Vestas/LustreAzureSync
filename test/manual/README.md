@@ -98,14 +98,14 @@ Common causes of failure:
 | renamed items missing at the new name | LustreAzureSync is not running, is behind on the changelog, or logged a warning for that rename |
 | only the `-X` names fail | expected. In a hierarchical-namespace account Azure rewrites these names (a backslash is treated as a path separator and a trailing dot is dropped), so the blob does not exist under the literal name that Lustre uses. Check the listing for the rewritten name |
 | only the `-R` names fail | the name is not representable as a blob name; check whether LustreAzureSync logged an error and decide whether you need to support it |
-| `azcopy rm failed` at the end | the identity lacks delete permission, or the path is a directory that azcopy cannot remove; the last lines of its output are printed. Remove the folder by hand with the printed command |
+| `azcopy rm did not finish cleanly` at the end | with `-C` the script cleans up through the `dfs` endpoint on a hierarchical-namespace account. If it still fails, the failed paths are printed; the cause is a permission problem or a blob under a name Azure rewrote (`-X`). Remove the folder by hand with the printed command |
 | names appear percent-encoded in `listing_*.tsv` | `azcopy ls` escapes them; the comparison then reports a mismatch even though the blob is right |
 | a deleted file's blob remains | expected unless LustreAzureSync runs with `-autoremove` (the script follows the unit, so check the unit file) |
 
 ## Cleaning up
 
-Without `-k` the Lustre test folder is deleted at the end. Without `-C` the test blobs stay in the container. Remove them with the command the script prints, for example:
+Without `-k` the Lustre test folder is deleted at the end. Without `-C` the test blobs stay in the container. Remove them with the command the script prints, for example (in a hierarchical-namespace account use the `dfs` endpoint as shown; `azcopy rm` on the `blob` endpoint deletes the files but fails on the directories):
 
 ```bash
-azcopy rm 'https://<account>.blob.core.windows.net/<container>/lasync_test_<timestamp>_<pid>' --recursive
+azcopy rm 'https://<account>.dfs.core.windows.net/<container>/lasync_test_<timestamp>_<pid>' --recursive
 ```

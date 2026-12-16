@@ -143,6 +143,10 @@ case "$TEST_DIR" in
 esac
 REL=${TEST_DIR#"$MOUNT_ROOT"/}
 CONTAINER_URL="https://${ACCOUNT}.${SUFFIX}/${CONTAINER}"
+# azcopy rm on the blob endpoint cannot delete the directories of a hierarchical-namespace account
+# (they fail while their files are being deleted); the dfs endpoint removes the tree recursively.
+CLEAN_URL=$CONTAINER_URL
+[ "$HNS" -eq 1 ] && CLEAN_URL="https://${ACCOUNT}.${SUFFIX/blob/dfs}/${CONTAINER}"
 
 RESULTS_DIR="$PWD/lasync_test_results_${STAMP}"
 mkdir -p "$RESULTS_DIR" || exit 2
@@ -616,12 +620,18 @@ fi
 if [ "$CLEAN_BLOBS" -eq 1 ]; then
     say "  removing test blobs from the container"
     sleep "$POLL"
-    if ! RM_OUT=$("$AZCOPY" rm "$CONTAINER_URL/$REL" --recursive 2>&1); then
-        note "azcopy rm failed, last lines of its output:"
-        echo "$RM_OUT" | tail -n 8 | tee -a "$LOG"
+    if ! RM_OUT=$("$AZCOPY" rm "$CLEAN_URL/$REL" --recursive 2>&1); then
+        note "azcopy rm did not finish cleanly (output saved in $LOG)"
+        echo "$RM_OUT" >> "$LOG"
+        echo "$RM_OUT" | grep -E 'Number of .*(Failed|Skipped)|Final Job Status|Total Number of Transfers' | grep -v ': 0$' | tee -a "$LOG"
+        RM_JOB=$(echo "$RM_OUT" | sed -n 's/^Job \([0-9a-fA-F-]*\) has started.*/\1/p' | head -n 1)
+        if [ -n "$RM_JOB" ]; then
+            say "  blobs azcopy could not delete (job $RM_JOB):"
+            "$AZCOPY" jobs show "$RM_JOB" --with-status=Failed 2>&1 | tail -n 25 | tee -a "$LOG"
+        fi
     fi
 else
-    note "test blobs remain under $CONTAINER_URL/$REL (rerun with -C or: $AZCOPY rm '$CONTAINER_URL/$REL' --recursive)"
+    note "test blobs remain under $CONTAINER_URL/$REL (rerun with -C or: $AZCOPY rm '$CLEAN_URL/$REL' --recursive)"
 fi
 
 say ""
