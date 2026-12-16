@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -44,6 +45,23 @@ func TestGetPathResolvesNestedDirs(t *testing.T) {
 	got, err := getPath("f", "b")
 	if err != nil || got != "a/b/f" {
 		t.Fatalf("got %q, err=%v", got, err)
+	}
+}
+
+func TestBlobURLKeepsSpecialCharactersInThePath(t *testing.T) {
+	serviceUrl = "https://acct.blob.core.windows.net"
+	containerName = "lustre"
+	name := "dir with space/.::TMPNAME:D:2:28%13911#?x&y=z+é/file.txt"
+
+	u, err := url.Parse(blobURL(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Fragment != "" || u.RawQuery != "" {
+		t.Fatalf("name leaked into fragment/query: %q %q", u.Fragment, u.RawQuery)
+	}
+	if want := "/lustre/" + name; u.Path != want {
+		t.Fatalf("got path %q, want %q", u.Path, want)
 	}
 }
 

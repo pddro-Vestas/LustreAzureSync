@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"sync"
 	"sync/atomic"
 
@@ -80,6 +81,16 @@ func getPath(name string, fid string) (string, error) {
 	}
 
 	return path, nil
+}
+
+// blobURL returns the URL of a blob or ADLS path with each path segment escaped, so names
+// containing %, ?, # or spaces address the intended object instead of being parsed as URL syntax.
+func blobURL(name string) string {
+	segments := strings.Split(name, "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	return fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, strings.Join(segments, "/"))
 }
 
 func isNotFound(err error) bool {
@@ -197,7 +208,7 @@ func set_metadata(name string) {
 			}
 		}
 
-		blobUrl := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, name)
+		blobUrl := blobURL(name)
 		blobClient, err := blob.NewClient(blobUrl, cred, nil)
 		if err != nil {
 			slog.Warn("Failed to get blobClient", "name", name, "error", err)
@@ -363,7 +374,7 @@ func renme_adls(rec *llapi.ChangelogRecord) error {
 	}
 
 	_, isDir := dirLookup[rec.SourceFid().String()]
-	path := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, sname)
+	path := blobURL(sname)
 	if isDir {
 		client, err := directory.NewClient(path, cred, nil)
 		if err != nil {
@@ -401,14 +412,14 @@ func renme_adls(rec *llapi.ChangelogRecord) error {
 }
 
 func move_blob(sourcePath string, targetPath string, checkSourceExists bool) {
-	targetBlobUrl := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, targetPath)
+	targetBlobUrl := blobURL(targetPath)
 	targetBlobClient, err := blob.NewClient(targetBlobUrl, cred, nil)
 	if err != nil {
 		slog.Warn("Failed to get targetBlobClient", "targetBlobUrl", targetBlobUrl, "error", err)
 		return
 	}
 
-	sourceBlobUrl := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, sourcePath)
+	sourceBlobUrl := blobURL(sourcePath)
 	sourceBlobClient, err := blob.NewClient(sourceBlobUrl, cred, nil)
 	if err != nil {
 		slog.Warn("Failed to get sourceBlobClient", "sourceBlobUrl", sourceBlobUrl, "error", err)
