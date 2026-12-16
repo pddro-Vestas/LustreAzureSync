@@ -322,11 +322,10 @@ func set_metadata(name string) {
 		slog.Warn("Failed to get metadata for file", "name", name, "error", err)
 		return
 	} else {
+		_, isDir := meta["hdi_isfolder"]
 		if usingHns == true {
 			// delete hdi_isfolder from meta if it exists
-			if _, ok := meta["hdi_isfolder"]; ok {
-				delete(meta, "hdi_isfolder")
-			}
+			delete(meta, "hdi_isfolder")
 		}
 
 		blobUrl := blobURL(name)
@@ -336,7 +335,16 @@ func set_metadata(name string) {
 			return
 		}
 		_, err = blobClient.SetMetadata(ctx, meta, nil)
-		if err != nil {
+		if isNotFound(err) {
+			if isDir {
+				// the directory was never created in storage, e.g. it existed before the sync started
+				slog.Debug("Directory not in storage yet, creating it", "name", name)
+				create_dir(name)
+			} else {
+				// archived blobs are created by the copytool, so there is nothing to update yet
+				slog.Debug("Blob not in storage yet, not updating metadata", "name", name)
+			}
+		} else if err != nil {
 			slog.Warn("Failed to set metadata", "name", name, "error", err)
 		}
 	}
