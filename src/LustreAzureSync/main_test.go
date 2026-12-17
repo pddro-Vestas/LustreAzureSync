@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 )
@@ -150,6 +151,25 @@ func TestIsSourcePathNotFound(t *testing.T) {
 	other := &azcore.ResponseError{StatusCode: http.StatusNotFound, ErrorCode: "FilesystemNotFound"}
 	if isSourcePathNotFound(other) || isSourcePathNotFound(nil) {
 		t.Fatal("other 404s and nil must not count as a missing source")
+	}
+}
+
+func TestShouldClearChangelog(t *testing.T) {
+	cases := []struct {
+		last, cleared int64
+		since         time.Duration
+		want          bool
+	}{
+		{466337467, 0, 0, true},
+		{1500, 1000, time.Second, false},
+		{2000, 1000, time.Second, true},
+		{1001, 1000, 6 * time.Minute, true},
+		{1000, 1000, time.Hour, false},
+	}
+	for _, c := range cases {
+		if got := shouldClearChangelog(c.last, c.cleared, c.since); got != c.want {
+			t.Errorf("shouldClearChangelog(%d, %d, %v) = %v, want %v", c.last, c.cleared, c.since, got, c.want)
+		}
 	}
 }
 

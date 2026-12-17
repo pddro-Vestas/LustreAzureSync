@@ -867,6 +867,17 @@ func pretty_print_changelog_record(rec *llapi.ChangelogRecord) {
 	fmt.Printf("  TypeCode=%d\n", rec.TypeCode())
 }
 
+const (
+	changelogClearEvery    = 1000
+	changelogClearInterval = 5 * time.Minute
+)
+
+// shouldClearChangelog tells when the records up to lastidx, which are all processed, should be
+// cleared: after enough new records, or after a while so a restart replays little on a quiet system.
+func shouldClearChangelog(lastidx, lastCleared int64, sinceLastClear time.Duration) bool {
+	return lastidx > lastCleared && (lastidx-lastCleared >= changelogClearEvery || sinceLastClear >= changelogClearInterval)
+}
+
 func process_changelog(mdtname string, userid string) {
 	follow := true
 	cl, err := llapi.ChangelogStart(mdtname, 0, follow)
@@ -876,6 +887,8 @@ func process_changelog(mdtname string, userid string) {
 	}
 
 	var lastidx int64 = 0
+	var lastCleared int64 = 0
+	lastClearTime := time.Now()
 
 	for {
 		rec, err := llapi.ChangelogRecv(cl)
@@ -936,10 +949,13 @@ func process_changelog(mdtname string, userid string) {
 		}
 		//slog.Info("Map sizes", "dirLookup", len(dirLookup), "symlinkLookup", len(symlinkLookup))
 
-		if lastidx%1000 == 0 {
+		if shouldClearChangelog(lastidx, lastCleared, time.Since(lastClearTime)) {
 			fmt.Printf("Clearing changelog up to index %d\n", lastidx)
 			if err := llapi.ChangelogClear(mdtname, userid, lastidx); err != nil {
 				slog.Warn("Failed to clear changelog", "lastidx", lastidx, "error", err)
+			} else {
+				lastCleared = lastidx
+				lastClearTime = time.Now()
 			}
 		}
 	}
