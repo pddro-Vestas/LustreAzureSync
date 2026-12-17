@@ -5,19 +5,23 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
+	"net/http"
+	"net/url"
 	"sync"
+	"sync/atomic"
 
-	//"log"
 	"log/slog"
 
-	//"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -27,7 +31,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azdatalake/file"
 
 	"github.com/edwardsp/LustreAzureSync/src/go-lustre/llapi"
-	//_ "net/http/pprof"
 )
 
 var mountRoot string
@@ -51,8 +54,10 @@ type lfsent struct {
 	parent string
 }
 
-var dirLookup map[string]lfsent
-var symlinkLookup map[string]lfsent
+var dirLookup = make(map[string]lfsent)
+var symlinkLookup = make(map[string]lfsent)
+
+const maxPathDepth = 4096
 
 func getPath(name string, fid string) (string, error) {
 	path := name
@@ -62,7 +67,12 @@ func getPath(name string, fid string) (string, error) {
 		msg := fmt.Sprintf("failed to find fid %s [ name='%s' ]", fid, name)
 		return "", errors.New(msg)
 	}
-	for f := fid; f != rootFid; f = e.parent {
+	// the depth limit guards against a parent cycle in dirLookup, which would otherwise loop forever
+	for depth, f := 0, fid; f != rootFid; f = e.parent {
+		if depth++; depth > maxPathDepth {
+			msg := fmt.Sprintf("path too deep or cyclic for fid %s [ name='%s' ]", fid, name)
+			return "", errors.New(msg)
+		}
 		e, ok = dirLookup[f]
 		if !ok {
 			msg := fmt.Sprintf("failed to find fid %s [ name='%s', path='%s' ]", fid, name, path)
@@ -72,6 +82,31 @@ func getPath(name string, fid string) (string, error) {
 	}
 
 	return path, nil
+}
+
+// blobURL returns the URL of a blob or ADLS path with each path segment escaped, so names
+// containing %, ?, # or spaces address the intended object instead of being parsed as URL syntax.
+func blobURL(name string) string {
+	segments := strings.Split(name, "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	return fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, strings.Join(segments, "/"))
+}
+
+func isNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
+}
+
+func isSourcePathNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound && respErr.ErrorCode == "SourcePathNotFound"
+}
+
+func isDirectoryNotEmpty(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr.ErrorCode == "DirectoryIsNotEmpty"
 }
 
 func get_meta(fname string) (_ map[string]*string, err error) {
@@ -115,14 +150,14 @@ func get_meta(fname string) (_ map[string]*string, err error) {
 	return meta, nil
 }
 
-// Retry function with backoff
+// Retry function with backoff. A 404 is never retried because it will not change.
 func retry(fn func() error) error {
 	for i := 0; i < maxRetries; i++ {
 		err := fn()
 		if err == nil {
 			return nil
 		}
-		if i == maxRetries-1 {
+		if i == maxRetries-1 || isNotFound(err) || isDirectoryNotEmpty(err) {
 			return err
 		}
 		backoff := time.Duration(i+1) * time.Second
@@ -140,11 +175,130 @@ func delete_blob(path string) {
 			return err
 		})
 		if err != nil {
-			slog.Warn("Failed to delete object", "path", path, "error", err)
+			if isNotFound(err) {
+				slog.Debug("Object already absent from storage", "path", path)
+			} else if isDirectoryNotEmpty(err) {
+				// File blobs are removed later by Robinhood (lhsm_remove) unless -autoremove is used,
+				// so retry the directory once they are gone.
+				slog.Debug("Directory is not empty in storage, retrying later", "path", path)
+				defer_dir_delete(path)
+			} else {
+				slog.Warn("Failed to delete object", "path", path, "error", err)
+			}
 		}
 	}
 }
 
+type pendingDir struct {
+	since   time.Time
+	lastTry time.Time
+}
+
+var (
+	pendingDirsMu   sync.Mutex
+	pendingDirs     = make(map[string]pendingDir)
+	pendingDirsFull bool
+)
+
+const (
+	pendingDirRetryInterval = time.Minute
+	pendingDirMaxAge        = 24 * time.Hour
+	// Bounds memory and storage/MDT load when a huge tree is deleted. Directories beyond
+	// the limit are not retried and may remain as empty directories in storage.
+	pendingDirMaxEntries = 100000
+	pendingDirBatchSize  = 500
+)
+
+func defer_dir_delete(path string) {
+	pendingDirsMu.Lock()
+	defer pendingDirsMu.Unlock()
+	if _, ok := pendingDirs[path]; ok {
+		return
+	}
+	if len(pendingDirs) >= pendingDirMaxEntries {
+		if !pendingDirsFull {
+			pendingDirsFull = true
+			slog.Warn("Too many directory deletes waiting for storage, not retrying further ones", "limit", pendingDirMaxEntries)
+		}
+		return
+	}
+	pendingDirs[path] = pendingDir{since: time.Now()}
+}
+
+func finish_pending_dir(path string) {
+	pendingDirsMu.Lock()
+	defer pendingDirsMu.Unlock()
+	delete(pendingDirs, path)
+	if len(pendingDirs) == 0 {
+		// a Go map never gives back the buckets of deleted entries, so start afresh
+		pendingDirs = make(map[string]pendingDir)
+	}
+	if len(pendingDirs) < pendingDirMaxEntries {
+		pendingDirsFull = false
+	}
+}
+
+// next_pending_dirs returns up to pendingDirBatchSize directories that were tried least
+// recently, deepest first, so children are tried before their parents.
+func next_pending_dirs() []string {
+	pendingDirsMu.Lock()
+	defer pendingDirsMu.Unlock()
+	paths := make([]string, 0, len(pendingDirs))
+	for p := range pendingDirs {
+		paths = append(paths, p)
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		a, b := pendingDirs[paths[i]], pendingDirs[paths[j]]
+		if !a.lastTry.Equal(b.lastTry) {
+			return a.lastTry.Before(b.lastTry)
+		}
+		return len(paths[i]) > len(paths[j])
+	})
+	if len(paths) > pendingDirBatchSize {
+		paths = paths[:pendingDirBatchSize]
+	}
+	now := time.Now()
+	for _, p := range paths {
+		e := pendingDirs[p]
+		e.lastTry = now
+		pendingDirs[p] = e
+	}
+	return paths
+}
+
+// retry_pending_dirs retries directory deletes that failed because blobs were still below them.
+func retry_pending_dirs() {
+	for _, p := range next_pending_dirs() {
+		pendingDirsMu.Lock()
+		since := pendingDirs[p].since
+		pendingDirsMu.Unlock()
+
+		if _, err := os.Lstat(mountRoot + "/" + p); err == nil {
+			// created again on Lustre, so it must stay
+			finish_pending_dir(p)
+			continue
+		}
+		_, err := client.DeleteBlob(ctx, containerName, p, nil)
+		switch {
+		case err == nil:
+			slog.Info("Deleted directory that was not empty earlier", "path", p)
+			finish_pending_dir(p)
+		case isNotFound(err):
+			finish_pending_dir(p)
+		case time.Since(since) > pendingDirMaxAge:
+			slog.Warn("Giving up deleting directory", "path", p, "error", err)
+			finish_pending_dir(p)
+		}
+	}
+}
+
+func pending_dir_loop() {
+	ticker := time.NewTicker(pendingDirRetryInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		retry_pending_dirs()
+	}
+}
 func create_symlink(name string) {
 	meta, err := get_meta(name)
 	if err != nil {
@@ -173,20 +327,29 @@ func set_metadata(name string) {
 		slog.Warn("Failed to get metadata for file", "name", name, "error", err)
 		return
 	} else {
+		_, isDir := meta["hdi_isfolder"]
 		if usingHns == true {
 			// delete hdi_isfolder from meta if it exists
-			if _, ok := meta["hdi_isfolder"]; ok {
-				delete(meta, "hdi_isfolder")
-			}
+			delete(meta, "hdi_isfolder")
 		}
 
-		blobUrl := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, name)
+		blobUrl := blobURL(name)
 		blobClient, err := blob.NewClient(blobUrl, cred, nil)
 		if err != nil {
 			slog.Warn("Failed to get blobClient", "name", name, "error", err)
+			return
 		}
 		_, err = blobClient.SetMetadata(ctx, meta, nil)
-		if err != nil {
+		if isNotFound(err) {
+			if isDir {
+				// the directory was never created in storage, e.g. it existed before the sync started
+				slog.Debug("Directory not in storage yet, creating it", "name", name)
+				create_dir(name)
+			} else {
+				// archived blobs are created by the copytool, so there is nothing to update yet
+				slog.Debug("Blob not in storage yet, not updating metadata", "name", name)
+			}
+		} else if err != nil {
 			slog.Warn("Failed to set metadata", "name", name, "error", err)
 		}
 	}
@@ -221,7 +384,7 @@ func unlnk(rec *llapi.ChangelogRecord) {
 
 		delete(symlinkLookup, rec.TargetFid().String())
 
-		slog.Info("unlnk symlink", "idx", rec.TargetFid(), "tname", tname)
+		slog.Info("unlnk symlink", "targetfid", rec.TargetFid(), "tname", tname)
 		delete_blob(tname)
 	} else {
 		if autoRemove == true {
@@ -244,8 +407,11 @@ func unlnk(rec *llapi.ChangelogRecord) {
 
 func create_dir(name string) {
 	meta, err := get_meta(name)
-	if err != nil {
-		slog.Warn("Failed to get metadata for directory", "name", name)
+	if errors.Is(err, fs.ErrNotExist) {
+		// typically a temporary directory that was renamed before this record was processed
+		slog.Debug("Directory no longer exists, not creating", "name", name)
+	} else if err != nil {
+		slog.Warn("Failed to get metadata for directory", "name", name, "error", err)
 	} else {
 		// only create in blob storage if it is a directory on the filesystem
 		if _, ok := meta["hdi_isfolder"]; !ok {
@@ -286,6 +452,9 @@ func mkdir(rec *llapi.ChangelogRecord) {
 }
 
 func rmdir(rec *llapi.ChangelogRecord) {
+	// forget the directory even if its path cannot be resolved, otherwise the entry leaks
+	delete(dirLookup, rec.TargetFid().String())
+
 	tname, err := getPath(rec.Name(), rec.ParentFid().String())
 	if err != nil {
 		slog.Warn("rmdir: Failed to get target path", "name", rec.Name(), "error", err)
@@ -297,7 +466,6 @@ func rmdir(rec *llapi.ChangelogRecord) {
 		return
 	}
 
-	delete(dirLookup, rec.TargetFid().String())
 	slog.Info("rmdir", "idx", rec.Index(), "type", rec.Type(), "targetfid", rec.TargetFid(), "tname", tname, "rec.SourceName()", rec.SourceName(), "rec.Name()", rec.Name(), "rec.JobID", rec.JobID())
 	delete_blob(tname)
 }
@@ -340,15 +508,24 @@ func renme_adls(rec *llapi.ChangelogRecord) error {
 	}
 
 	_, isDir := dirLookup[rec.SourceFid().String()]
-	path := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, sname)
+	path := blobURL(sname)
 	if isDir {
 		client, err := directory.NewClient(path, cred, nil)
 		if err != nil {
 			return errors.New("Unable to create directory client")
 		}
 		_, err = client.Rename(ctx, tname, nil)
+		if isNotFound(err) {
+			// The source was never created in storage, e.g. a temporary directory that was
+			// renamed before its mkdir was processed. Make sure the target exists instead.
+			slog.Debug("Rename source not in storage, creating target", "source", sname, "target", tname)
+			create_dir(tname)
+			update_dirLookup(rec)
+			update_symlinkLookup(rec)
+			return nil
+		}
 		if err != nil {
-			return errors.New("Unable to rename directory")
+			return fmt.Errorf("unable to rename directory: %w", err)
 		}
 
 	} else {
@@ -357,8 +534,12 @@ func renme_adls(rec *llapi.ChangelogRecord) error {
 			return errors.New("Unable to create file client")
 		}
 		_, err = client.Rename(ctx, tname, nil)
-		if err != nil {
-			return errors.New("Unable to rename file")
+		if isSourcePathNotFound(err) {
+			// The file was never archived (or synced), so storage has nothing to rename;
+			// it will be archived under its new name.
+			slog.Debug("Rename source not in storage", "source", sname, "target", tname)
+		} else if err != nil {
+			return fmt.Errorf("unable to rename file: %w", err)
 		}
 	}
 
@@ -369,16 +550,18 @@ func renme_adls(rec *llapi.ChangelogRecord) error {
 }
 
 func move_blob(sourcePath string, targetPath string, checkSourceExists bool) {
-	targetBlobUrl := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, targetPath)
+	targetBlobUrl := blobURL(targetPath)
 	targetBlobClient, err := blob.NewClient(targetBlobUrl, cred, nil)
 	if err != nil {
 		slog.Warn("Failed to get targetBlobClient", "targetBlobUrl", targetBlobUrl, "error", err)
+		return
 	}
 
-	sourceBlobUrl := fmt.Sprintf("%s/%s/%s", serviceUrl, containerName, sourcePath)
+	sourceBlobUrl := blobURL(sourcePath)
 	sourceBlobClient, err := blob.NewClient(sourceBlobUrl, cred, nil)
 	if err != nil {
 		slog.Warn("Failed to get sourceBlobClient", "sourceBlobUrl", sourceBlobUrl, "error", err)
+		return
 	}
 
 	if checkSourceExists {
@@ -457,7 +640,11 @@ func renme_copyblob(rec *llapi.ChangelogRecord) {
 		var wg sync.WaitGroup
 
 		slog.Info("Moving archived files in BLOB storage")
-		move_blob(sname, tname, false)
+		// move the directory marker if it exists, then make sure the target marker exists
+		// (the source marker is missing for directories that were never synced, such as
+		// temporary directories that were renamed before their mkdir was processed)
+		move_blob(sname, tname, true)
+		create_dir(tname)
 		dirprefix := sname + "/"
 		counter := 0
 		pager := client.NewListBlobsFlatPager(containerName, &azblob.ListBlobsFlatOptions{
@@ -568,66 +755,97 @@ func update_metadata(rec *llapi.ChangelogRecord) {
 	}
 }
 
+func create_file_dict(path string, root string, isDir bool, isSymlink bool) (map[string]string, error) {
+	fileDict := make(map[string]string)
+	fileDict["isDir"] = fmt.Sprintf("%t", isDir)
+	fileDict["isSymlink"] = fmt.Sprintf("%t", isSymlink)
+	fileDict["name"] = filepath.Base(path)
+	fileDict["parent"] = filepath.Dir(path)
+
+	f, err := llapi.Path2Fid(path)
+	var fid string
+	var pfid string = ""
+
+	if err == nil {
+		fid = f.String()
+	} else {
+		slog.Error("failed to get fid", "path", path, "error", err)
+		return fileDict, err
+	}
+
+	if path != root {
+		f, err := llapi.Path2Fid(fileDict["parent"])
+		if err == nil {
+			pfid = f.String()
+		} else {
+			slog.Error("failed to get fid", "parent", fileDict["parent"], "error", err)
+			return fileDict, err
+		}
+	}
+	fileDict["fid"] = fid
+	fileDict["parentFid"] = pfid
+
+	return fileDict, nil
+}
+
 // walk the filesystem and put all paths into a map
 // NOTE: all errors are written to the error log but the walk will continue
-func walk_filesystem(root string) (dirFidToPath map[string]lfsent, symlinkFidToPath map[string]lfsent) {
-	dirFidToPath = make(map[string]lfsent)
-	symlinkFidToPath = make(map[string]lfsent)
-	nEntries := 0
-	nSymlinks := 0
-	nDirectories := 0
-	filepath.Walk(root, func(path string, fileInfo os.FileInfo, err error) error {
+func walk_filesystem(root string, messages chan map[string]string) {
+
+	var nEntries, nSymlinks, nDirectories atomic.Int64
+
+	sem := make(chan struct{}, 64)
+	var wg sync.WaitGroup
+
+	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		// Log errors and continue rather than stopping entirely.
 		if err != nil {
 			slog.Error("Error accessing path", "path", path, "error", err)
 			return nil
 		}
-		// Additional check to ensure fileInfo is non-nil
-		if fileInfo == nil {
-			slog.Error("Nil fileInfo encountered", "path", path)
+		if d == nil {
 			return nil
 		}
-		nEntries++
-		if nEntries%10000 == 0 {
-			slog.Info("Walking filesystem", "total_entries", nEntries, "total_dirs", nDirectories, "total_symlinks", nSymlinks)
+
+		n := nEntries.Add(1)
+		if n%10000 == 0 {
+			slog.Info("Walking filesystem", "total_entries", n, "total_dirs", nDirectories.Load(), "total_symlinks", nSymlinks.Load())
 		}
-		isDir := fileInfo.IsDir()
-		isSymlink := fileInfo.Mode()&os.ModeSymlink != 0
-		if !(isDir || isSymlink) {
+
+		// only directories and symlinks are tracked; the entry type comes
+		// from the directory read so no extra stat is needed
+		var isDir, isSymlink bool
+		switch {
+		case d.IsDir():
+			isDir = true
+			nDirectories.Add(1)
+		case d.Type()&fs.ModeSymlink != 0:
+			isSymlink = true
+			nSymlinks.Add(1)
+		default:
 			return nil
 		}
-		name := filepath.Base(path)
-		parent := filepath.Dir(path)
-		var fid string
-		var pfid string = ""
-		f, err := llapi.Path2Fid(path)
-		if err == nil {
-			fid = f.String()
-		} else {
-			slog.Error("failed to get fid", "path", path, "error", err)
-			return nil // Continue walking rather than exiting
-		}
-		if path != root {
-			f, err := llapi.Path2Fid(parent)
-			if err == nil {
-				pfid = f.String()
-			} else {
-				slog.Error("failed to get fid", "parent", parent, "error", err)
-				return nil // Continue walking rather than exiting
+
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			fileDict, err := create_file_dict(path, root, isDir, isSymlink)
+			if err != nil {
+				slog.Warn("Failed to create file dict", "path", path, "error", err)
+				return
 			}
-		}
-		//fmt.Printf("%s : %s %s [%s]\n", fid, name, parent, path)
-		if isDir {
-			nDirectories++
-			dirFidToPath[fid] = lfsent{name, pfid}
-		} else {
-			nSymlinks++
-			symlinkFidToPath[fid] = lfsent{name, pfid}
-		}
+			messages <- fileDict
+		}()
 
 		return nil
 	})
-	return dirFidToPath, symlinkFidToPath
+
+	wg.Wait()
+	close(messages)
+
 }
 
 func pretty_print_changelog_record(rec *llapi.ChangelogRecord) {
@@ -646,7 +864,18 @@ func pretty_print_changelog_record(rec *llapi.ChangelogRecord) {
 	fmt.Println("  TargetFid=" + rec.TargetFid().String())
 	fmt.Println("  Time=" + rec.Time().String())
 	fmt.Println("  Type=" + rec.Type())
-	fmt.Println("  TypeCode=" + string(rec.TypeCode()))
+	fmt.Printf("  TypeCode=%d\n", rec.TypeCode())
+}
+
+const (
+	changelogClearEvery    = 1000
+	changelogClearInterval = 5 * time.Minute
+)
+
+// shouldClearChangelog tells when the records up to lastidx, which are all processed, should be
+// cleared: after enough new records, or after a while so a restart replays little on a quiet system.
+func shouldClearChangelog(lastidx, lastCleared int64, sinceLastClear time.Duration) bool {
+	return lastidx > lastCleared && (lastidx-lastCleared >= changelogClearEvery || sinceLastClear >= changelogClearInterval)
 }
 
 func process_changelog(mdtname string, userid string) {
@@ -658,6 +887,8 @@ func process_changelog(mdtname string, userid string) {
 	}
 
 	var lastidx int64 = 0
+	var lastCleared int64 = 0
+	lastClearTime := time.Now()
 
 	for {
 		rec, err := llapi.ChangelogRecv(cl)
@@ -718,9 +949,14 @@ func process_changelog(mdtname string, userid string) {
 		}
 		//slog.Info("Map sizes", "dirLookup", len(dirLookup), "symlinkLookup", len(symlinkLookup))
 
-		if lastidx%1000 == 0 {
+		if shouldClearChangelog(lastidx, lastCleared, time.Since(lastClearTime)) {
 			fmt.Printf("Clearing changelog up to index %d\n", lastidx)
-			llapi.ChangelogClear(mdtname, userid, lastidx)
+			if err := llapi.ChangelogClear(mdtname, userid, lastidx); err != nil {
+				slog.Warn("Failed to clear changelog", "lastidx", lastidx, "error", err)
+			} else {
+				lastCleared = lastidx
+				lastClearTime = time.Now()
+			}
 		}
 	}
 
@@ -818,7 +1054,28 @@ func main() {
 	}
 
 	slog.Info("Initialising")
-	dirLookup, symlinkLookup = walk_filesystem(mountRoot)
+
+	messages := make(chan map[string]string, 1024)
+	startTime := time.Now()
+	go func() { walk_filesystem(mountRoot, messages) }()
+	for {
+		j, more := <-messages
+		if more {
+			if j["isDir"] == "true" {
+				dirLookup[j["fid"]] = lfsent{name: j["name"], parent: j["parentFid"]}
+			} else {
+				symlinkLookup[j["fid"]] = lfsent{name: j["name"], parent: j["parentFid"]}
+			}
+
+		} else {
+			slog.Info("Processed all files")
+			break
+		}
+	}
+	stopTime := time.Now()
+	slog.Info("Finished walking filesystem", "duration", stopTime.Sub(startTime))
+
 	slog.Info("Ready - starting changelog processing")
+	go pending_dir_loop()
 	process_changelog(mdtname, userid)
 }

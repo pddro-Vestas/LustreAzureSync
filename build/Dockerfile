@@ -19,7 +19,7 @@ ENV LUSTRE_CLIENT_DEB="lustre-client_${LUSTRE_VER}_amd64.deb" \
     LEMUR_SRC_DIR="/usr/src/lemur" \
     TEMP_DIR="/tmp/lustre" \
     \
-    GO_PKG="go1.21.4.linux-amd64.tar.gz" \
+    GO_PKG="go1.27.4.linux-amd64.tar.gz" \
     GO_BIN_FOLDER="${USR_LOCAL}/go"
 
 # These setup the go flags for building lemur.

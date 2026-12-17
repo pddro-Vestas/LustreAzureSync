@@ -1,0 +1,128 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: '1.27.4'
+  # Lustre release tag from https://github.com/lustre/lustre-release to build liblustreapi from.
+  LUSTRE_REF: 'v2_17_90'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Build on EL9 so the binary links against the same glibc as AlmaLinux/RHEL 9 hosts.
+    container:
+      image: almalinux:9
+
+    steps:
+      - name: Install build tools
+        run: |
+          dnf install -y dnf-plugins-core
+          dnf config-manager --set-enabled crb
+          dnf install -y gcc git tar make autoconf automake libtool flex bison perl python3 diffutils \
+            pkgconf-pkg-config libyaml-devel zlib-devel libnl3-devel libselinux-devel openssl-devel libmount-devel
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Mark workspace as safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # ---------------------------------------------------------------------------
+      # ALTERNATIVE: use the Azure Managed Lustre (amlfs) el9 packages instead of
+      # building Lustre from source. To switch, replace the three steps below
+      # ("Restore Lustre client build cache", "Build Lustre client libraries from
+      # source" and "Install Lustre client libraries") with this step and set
+      # LUSTRE_VERSION to the version of the clients you deploy to.
+      #
+      # The RPMs are downloaded directly because repodata/repomd.xml returned 403 to
+      # GitHub-hosted runners, so `dnf install` from the repo does not work in CI.
+      # Also add `rpm cpio` to the "Install build tools" packages.
+      #
+      # - name: Install Lustre client development files (amlfs packages)
+      #   env:
+      #     LUSTRE_VERSION: '2.15.8_39_g2d32b59'
+      #   run: |
+      #     # Runtime libraries liblustreapi links against; needed by the linker.
+      #     dnf install -y zlib libyaml libselinux libnl3 libmount openssl-libs
+      #     base=https://packages.microsoft.com/yumrepos/amlfs-el9/Packages/l
+      #     mkdir /tmp/lustre && cd /tmp/lustre
+      #     for pkg in "lustre-client-${LUSTRE_VERSION}-1-1.el9.x86_64.rpm" "lustre-client-${LUSTRE_VERSION}-devel-1-1.el9.x86_64.rpm"; do
+      #       curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -O "$base/$pkg"
+      #     done
+      #     # Extract only the headers and liblustreapi; no kernel modules are needed to compile.
+      #     for rpm in *.rpm; do (cd / && rpm2cpio "/tmp/lustre/$rpm" | cpio -idm --quiet); done
+      #     ldconfig
+      #     ls /usr/include/lustre/lustreapi.h
+      # ---------------------------------------------------------------------------
+
+      - name: Restore Lustre client build cache
+        id: lustre-cache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/lustre-stage
+          key: lustre-${{ env.LUSTRE_REF }}-el9
+
+      - name: Build Lustre client libraries from source
+        if: steps.lustre-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$LUSTRE_REF" https://github.com/lustre/lustre-release.git /tmp/lustre-release
+          cd /tmp/lustre-release
+          sh autogen.sh
+          # Userspace only: no kernel modules or servers are needed for liblustreapi and its headers.
+          ./configure --enable-client --disable-server --disable-modules --disable-tests \
+            --disable-gss --disable-crypto --prefix=/usr --libdir=/usr/lib64
+          make -j"$(nproc)"
+          make install DESTDIR=/tmp/lustre-stage
+
+      - name: Install Lustre client libraries
+        run: |
+          cp -a /tmp/lustre-stage/usr/. /usr/
+          ldconfig
+          ls /usr/include/lustre/lustreapi.h /usr/lib64/liblustreapi.so
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Package
+        run: |
+          tar -czf LustreAzureSync-linux-amd64-el9.tar.gz LustreAzureSync
+          sha256sum LustreAzureSync-linux-amd64-el9.tar.gz > LustreAzureSync-linux-amd64-el9.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LustreAzureSync-linux-amd64-el9
+          path: |
+            LustreAzureSync-linux-amd64-el9.tar.gz
+            LustreAzureSync-linux-amd64-el9.tar.gz.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: LustreAzureSync-linux-amd64-el9
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: |
+            LustreAzureSync-linux-amd64-el9.tar.gz
+            LustreAzureSync-linux-amd64-el9.tar.gz.sha256
