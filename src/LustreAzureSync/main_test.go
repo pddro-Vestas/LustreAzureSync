@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -138,6 +139,17 @@ func TestPendingDirDeleteIsDroppedWhenDirectoryIsRecreated(t *testing.T) {
 	retry_pending_dirs()
 	if len(pendingDirs) != 0 {
 		t.Fatalf("expected the pending entry to be dropped, got %d", len(pendingDirs))
+	}
+}
+
+func TestIsSourcePathNotFound(t *testing.T) {
+	notFound := &azcore.ResponseError{StatusCode: http.StatusNotFound, ErrorCode: "SourcePathNotFound"}
+	if !isSourcePathNotFound(notFound) || !isSourcePathNotFound(fmt.Errorf("wrapped: %w", notFound)) {
+		t.Fatal("expected SourcePathNotFound to be detected, also when wrapped")
+	}
+	other := &azcore.ResponseError{StatusCode: http.StatusNotFound, ErrorCode: "FilesystemNotFound"}
+	if isSourcePathNotFound(other) || isSourcePathNotFound(nil) {
+		t.Fatal("other 404s and nil must not count as a missing source")
 	}
 }
 

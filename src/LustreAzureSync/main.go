@@ -99,6 +99,11 @@ func isNotFound(err error) bool {
 	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
 }
 
+func isSourcePathNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound && respErr.ErrorCode == "SourcePathNotFound"
+}
+
 func isDirectoryNotEmpty(err error) bool {
 	var respErr *azcore.ResponseError
 	return errors.As(err, &respErr) && respErr.ErrorCode == "DirectoryIsNotEmpty"
@@ -529,7 +534,11 @@ func renme_adls(rec *llapi.ChangelogRecord) error {
 			return errors.New("Unable to create file client")
 		}
 		_, err = client.Rename(ctx, tname, nil)
-		if err != nil {
+		if isSourcePathNotFound(err) {
+			// The file was never archived (or synced), so storage has nothing to rename;
+			// it will be archived under its new name.
+			slog.Debug("Rename source not in storage", "source", sname, "target", tname)
+		} else if err != nil {
 			return fmt.Errorf("unable to rename file: %w", err)
 		}
 	}
